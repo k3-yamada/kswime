@@ -21,7 +21,7 @@ curl -sSfL -o boundary.def $M/rules/boundary.def
 curl -sSfL -o segmenter.def $M/rules/segmenter.def
 # English frequencies: case-fold alphabetic 1-grams, sum counts, keep top 150k
 curl -sSfL -o frequency-all.txt.gz https://media.githubusercontent.com/media/hackerb9/gwordlist/master/frequency-all.txt.gz
-zcat frequency-all.txt.gz | awk 'NR>1 && $2 ~ /^[A-Za-z]+$/ {w=tolower($2); c=$3; gsub(",","",c); print w"\t"c}' \
+gzip -dc frequency-all.txt.gz | awk 'NR>1 && $2 ~ /^[A-Za-z]+$/ {w=tolower($2); c=$3; gsub(",","",c); print w"\t"c}' \
   | awk -F'\t' '{a[$1]+=$2} END{for(w in a) print w"\t"a[w]}' | sort -t$'\t' -k2,2nr | awk 'NR<=150000' > en_gbooks.tsv
 rm -f frequency-all.txt.gz
 # SCOWL / ESDB words up to size 70 (plain lowercase words and simple contractions)

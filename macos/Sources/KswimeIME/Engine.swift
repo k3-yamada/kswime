@@ -23,6 +23,10 @@ struct Piece {
     let confidence: Int32
     /// bunsetsu of the selected candidate (Japanese pieces only)
     let segments: [Segment]
+    /// Candidates of the bunsetsu the engine was told has the focus, and the
+    /// one shown; empty unless the piece has several bunsetsu.
+    let segCandidates: [String]
+    let segSelected: Int
 
     /// One bunsetsu: where it ends as a keystroke position, and in UTF-16
     /// units of `text` (what `NSRange` counts).
@@ -88,6 +92,10 @@ final class Engine {
                 segments.append(Piece.Segment(keyEnd: Int(ksw_piece_segment_key_end(handle, i, j)),
                                               utf16End: Int(ksw_piece_segment_utf16_end(handle, i, j))))
             }
+            var segCands: [String] = []
+            for c in 0..<ksw_piece_seg_candidate_count(handle, i) {
+                segCands.append(String(cString: ksw_piece_seg_candidate(handle, i, c)))
+            }
             pieces.append(Piece(
                 lang: PieceLang(rawValue: ksw_piece_lang(handle, i)) ?? .neutral,
                 start: Int(ksw_piece_start(handle, i)),
@@ -98,9 +106,27 @@ final class Engine {
                 selected: Int(ksw_piece_selected(handle, i)),
                 pending: ksw_piece_pending(handle, i) != 0,
                 confidence: ksw_piece_confidence(handle, i),
-                segments: segments))
+                segments: segments,
+                segCandidates: segCands,
+                segSelected: Int(ksw_piece_seg_selected(handle, i))))
         }
         return pieces
+    }
+
+    // MARK: candidates of one bunsetsu
+
+    /// Which bunsetsu of the `run`-th run has the focus; the next `compose`
+    /// then fills the piece's `segCandidates`.
+    func setSegmentFocus(run: Int, seg: Int) { ksw_set_segment_focus(handle, Int32(run), Int32(seg)) }
+
+    @discardableResult
+    func nextSegmentCandidate(run: Int, seg: Int, step: Int = 1) -> Bool {
+        ksw_next_segment_candidate(handle, Int32(run), Int32(seg), Int32(step)) != 0
+    }
+
+    @discardableResult
+    func selectSegmentCandidate(run: Int, seg: Int, index: Int) -> Bool {
+        ksw_select_segment_candidate(handle, Int32(run), Int32(seg), Int32(index)) != 0
     }
 
     var rendered: String { String(cString: ksw_rendered(handle)) }
@@ -112,6 +138,12 @@ final class Engine {
 
     @discardableResult
     func selectCandidate(run: Int = -1, index: Int) -> Bool { ksw_select_candidate(handle, Int32(run), Int32(index)) != 0 }
+
+    /// Width forms of a Japanese run (F8 / F9); the codes match `ksw_select_form`.
+    enum Form: Int32 { case halfKatakana = 0, fullRoman = 1 }
+
+    @discardableResult
+    func selectForm(run: Int = -1, _ form: Form) -> Bool { ksw_select_form(handle, Int32(run), form.rawValue) != 0 }
 
     // MARK: learning
 
@@ -138,6 +170,14 @@ final class Engine {
 
     var weightsTSV: String { String(cString: ksw_export_weights(handle)) }
     func importWeights(_ text: String) { ksw_import_weights(handle, text) }
+
+    /// The history of chosen words, which every engine of the process shares:
+    /// loading it through one engine loads it for all.
+    var historyTSV: String { String(cString: ksw_export_history(handle)) }
+    func importHistory(_ text: String) { ksw_import_history(handle, text) }
+    /// Forget the shared history; once per erase, not once per engine.
+    func clearHistory() { ksw_clear_history(handle) }
+    func setUserDictionary(_ text: String) { ksw_set_user_dictionary(handle, text) }
     func resetLearning() { ksw_reset_learning(handle) }
     func setLearningPaused(_ paused: Bool) { ksw_set_learning_paused(handle, paused ? 1 : 0) }
     var explanation: String { String(cString: ksw_explain(handle)) }

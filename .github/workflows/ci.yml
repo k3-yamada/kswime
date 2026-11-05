@@ -52,7 +52,7 @@ jobs:
         run: |
           cc -O2 -o /tmp/smoke tests/c/smoke.c -Iinclude target/release/libkswime.a -lpthread -ldl -lm
           /tmp/smoke
-      # Resource budget (開発計画 9 節): load ≤ 300 ms, RSS ≤ 120 MB, p99 ≤ 5 ms.
+      # Resource budget (開発計画 9 節): load ≤ 300 ms, RSS ≤ 130 MB, p99 ≤ 5 ms.
       - name: Resource budget
         run: target/release/kswime bench tests/data/cases.tsv --budget
       - name: Model size

@@ -2,12 +2,48 @@
 //! keystrokes and reads back as composed pieces.  Depends only on the domain
 //! ports; no file, OS or UI knowledge.
 
-use crate::application::convert;
+use crate::application::convert::{self, SegmentPick};
+use crate::application::history::{new_shared, History, SharedHistory};
 use crate::application::judge::Lattice;
 use crate::application::learn::Learner;
 use crate::application::weights::{feat, Config, Strength, Weights, FEATURE_DOCS, FEATURE_NAMES};
-use crate::domain::{Analysis, Context, CorrectionStore, Knowledge, Lang, Piece, PieceSeg, SegEnd};
+use crate::domain::transliterate::{to_fullwidth_ascii, to_halfwidth_katakana};
+use crate::domain::{Analysis, Candidate, Context, CorrectionStore, Knowledge, Lang, Piece, PieceSeg, SegEnd};
 use std::collections::HashMap;
+
+/// Width forms a Japanese run can take besides the converter's candidates
+/// (the F8 / F9 keys of Japanese IMEs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// the reading in half-width katakana (F8)
+    HalfKatakana,
+    /// the typed keystrokes in full-width alphanumerics (F9)
+    FullRoman,
+}
+
+/// Kana typed before the last Japanese run is worth predicting from: one kana
+/// starts too many words to say anything.
+const PREDICT_MIN_KANA: usize = 2;
+
+/// A word of fewer kana is not worth remembering: it is part of a longer one
+/// as often as it is a word.
+const RECORD_MIN_KANA: usize = 2;
+
+/// Predictions are picked from this many times as many cheapest words as are
+/// shown, so the word before can move a cheap-but-unlikely word down.
+const PREDICT_POOL_FACTOR: usize = 4;
+
+/// What a learned word the dictionary does not list under this prefix costs,
+/// before its history makes it cheaper: about an ordinary noun.
+const HISTORY_ONLY_COST: i64 = 6000;
+
+/// The surface of `form` for a run with reading `kana` typed as `typed`.
+fn form_surface(form: Form, kana: &str, typed: &str) -> String {
+    match form {
+        Form::HalfKatakana => to_halfwidth_katakana(&kana.chars().map(convert::to_katakana).collect::<String>()),
+        Form::FullRoman => to_fullwidth_ascii(typed),
+    }
+}
 
 pub struct InputSession<'k> {
     kb: &'k dyn Knowledge,
@@ -22,6 +58,16 @@ pub struct InputSession<'k> {
     corrections: HashMap<String, i32>,
     /// candidate choice per Japanese run, reset on buffer change
     choices: HashMap<usize, usize>,
+    /// bunsetsu the user chose a surface for, per Japanese run; dropped with
+    /// the choices when the buffer changes, and with a run's own entry when a
+    /// whole candidate is chosen for it
+    picks: HashMap<usize, Vec<SegmentPick>>,
+    /// the bunsetsu whose candidates the front-end wants: (run, bunsetsu)
+    seg_focus: Option<(usize, usize)>,
+    /// what the user chose when words were converted (shared by every engine of a process)
+    history: SharedHistory,
+    /// the last content word committed, which the next one is counted after
+    last_word: Option<String>,
     /// keystroke languages the user forced in this composition
     forced: Vec<Option<Lang>>,
     /// keystrokes moved by boundary nudges (Shift+arrow): learned once, when
@@ -52,6 +98,10 @@ impl<'k> InputSession<'k> {
             after_lang: None,
             corrections: HashMap::new(),
             choices: HashMap::new(),
+            picks: HashMap::new(),
+            seg_focus: None,
+            history: new_shared(),
+            last_word: None,
             forced: Vec::new(),
             nudged: Vec::new(),
             nudge_pending: false,
@@ -65,6 +115,110 @@ impl<'k> InputSession<'k> {
 
     pub fn kb(&self) -> &'k dyn Knowledge {
         self.kb
+    }
+
+    /// Commit the composition as the text the user wanted: in each Japanese
+    /// run the longest candidate that begins the text still to be matched is
+    /// chosen, then everything is committed (and so learned from).  False
+    /// when the text was not matched in full; what was typed is committed
+    /// all the same.
+    pub fn commit_as(&mut self, expected: &str) -> bool {
+        let pieces = self.compose(true);
+        let mut rest = expected;
+        let mut matched = true;
+        let mut run = 0usize;
+        for p in &pieces {
+            if !p.candidates.is_empty() {
+                let best = p.candidates.iter().enumerate().filter(|(_, c)| !c.is_empty() && rest.starts_with(c.as_str())).max_by_key(|(_, c)| c.len());
+                let Some((at, chosen)) = best else {
+                    matched = false;
+                    break;
+                };
+                self.choices.insert(run, at);
+                rest = &rest[chosen.len()..];
+                run += 1;
+            } else if rest.starts_with(p.text.as_str()) {
+                rest = &rest[p.text.len()..];
+            } else {
+                matched = false;
+                break;
+            }
+        }
+        self.commit();
+        matched && rest.is_empty()
+    }
+
+    /// Remember what was committed: every content word is counted (after the
+    /// word before it), and a word the user put in the place of the
+    /// converter's own word is chosen, the converter's passed over.
+    fn record_history(&mut self, pieces: &[Piece]) {
+        let history = self.history.clone();
+        let mut hist = history.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut prev = self.last_word.clone();
+        for p in pieces {
+            if p.lang != Lang::Ja {
+                prev = None;
+                continue;
+            }
+            let typed: Vec<char> = p.kana.chars().collect();
+            let reading: Vec<char> = p.predicted_reading.as_deref().map_or_else(|| typed.clone(), |r| r.chars().collect());
+            let Some(words) = convert::align_words(self.kb, &reading, &p.text) else {
+                prev = None;
+                continue;
+            };
+            // the converter's own spelling of the same reading, by kana range
+            let default_words = match p.candidates.first() {
+                Some(d) if *d != p.text => convert::align_words(self.kb, &typed, d),
+                _ => None,
+            };
+            let mut at = 0;
+            let mut default_at: Vec<(usize, usize, &convert::AlignedWord)> = Vec::new();
+            if let Some(ds) = &default_words {
+                let mut from = 0;
+                for d in ds {
+                    default_at.push((from, from + d.kana_len, d));
+                    from += d.kana_len;
+                }
+            }
+            for w in &words {
+                let span = (at, at + w.kana_len);
+                at = span.1;
+                if self.kb.is_function(w.lid) || w.kana_len < RECORD_MIN_KANA {
+                    continue;
+                }
+                let word_reading = &reading[span.0..span.1];
+                if let Some((_, _, d)) = default_at.iter().find(|(a, b, d)| (*a, *b) == span && d.surface != w.surface) {
+                    let cost_of = |s: &str| self.kb.lookup(word_reading).iter().filter(|e| e.surface == s).map(|e| e.cost as i32).min().unwrap_or(0);
+                    hist.choose(word_reading, &w.surface, cost_of(&w.surface) - cost_of(&d.surface));
+                    hist.pass_over(word_reading, &d.surface);
+                }
+                hist.count(word_reading, &w.surface, prev.as_deref());
+                prev = Some(w.surface.clone());
+            }
+        }
+        drop(hist);
+        self.last_word = prev;
+    }
+
+    /// The history this session learns into and converts with.
+    pub fn history(&self) -> SharedHistory {
+        self.history.clone()
+    }
+
+    /// Learn into (and convert with) `history` instead: the engines of one
+    /// process share a single one.
+    pub fn set_history(&mut self, history: SharedHistory) {
+        self.history = history;
+    }
+
+    fn lock_history(&self) -> std::sync::MutexGuard<'_, History> {
+        self.history.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Replace what the session knows (a dictionary the user just edited).
+    /// What was typed so far is kept and read against the new knowledge.
+    pub fn set_knowledge(&mut self, kb: &'k dyn Knowledge) {
+        self.kb = kb;
     }
 
     pub fn weights(&self) -> &Weights {
@@ -105,6 +259,7 @@ impl<'k> InputSession<'k> {
             "use_boundary" => self.config.use_boundary = v != 0.0,
             "pending_max_len" => self.config.pending_max_len = v as usize,
             "n_best" => self.config.n_best = v as usize,
+            "predict" => self.config.predict = v.max(0.0) as usize,
             "lr_indicator" => self.learner.lr_indicator = v as f32,
             "lr_cost" => self.learner.lr_cost = v as f32,
             _ => return false,
@@ -133,6 +288,8 @@ impl<'k> InputSession<'k> {
         self.forced.push(None);
         self.nudged.push(false);
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
     }
 
     pub fn push_str(&mut self, s: &str) {
@@ -143,6 +300,8 @@ impl<'k> InputSession<'k> {
 
     pub fn backspace(&mut self) -> Option<char> {
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
         // Backspace backs out of a boundary adjustment: the boundary returns
         // to the engine's own and nothing is learned.
         self.discard_nudges();
@@ -170,6 +329,8 @@ impl<'k> InputSession<'k> {
             _ => {}
         }
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
         true
     }
 
@@ -252,6 +413,8 @@ impl<'k> InputSession<'k> {
         self.nudge_pending = false;
         self.cuts.clear();
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
     }
 
     // ---- context --------------------------------------------------------
@@ -266,6 +429,11 @@ impl<'k> InputSession<'k> {
             Some(c) if is_japanese_char(c) => Some(Lang::Ja),
             Some(_) => None,
         };
+        // no text before the caret means a new field or paragraph: the word
+        // committed before it no longer precedes what is typed next
+        if trimmed.is_empty() {
+            self.last_word = None;
+        }
         let pos = self.kb.pos();
         let rid = if lang.is_some() { pos.noun_general } else { pos.bos };
         let mut en_run: u8 = 0;
@@ -291,6 +459,7 @@ impl<'k> InputSession<'k> {
     pub fn reset_context(&mut self) {
         self.ctx = Context { rid: self.kb.pos().bos, lang: None, after_space: false, en_run: 0 };
         self.after_lang = None;
+        self.last_word = None;
     }
 
     pub fn context(&self) -> Context {
@@ -369,21 +538,53 @@ impl<'k> InputSession<'k> {
                     let kana_chars: Vec<char> = kana.chars().collect();
                     let eos = j >= segs.len();
                     let kana_cuts = self.kana_cuts(start, end, &kana);
-                    let cands = convert::convert_with_cuts(self.kb, &kana_chars, prev_rid, eos, self.config.n_best, self.config.use_boundary, &kana_cuts);
-                    let candidates: Vec<String> = cands.iter().map(|c| c.surface.clone()).collect();
+                    let mut cands = {
+                        let hist = self.lock_history();
+                        convert::convert_ranked(self.kb, &kana_chars, prev_rid, eos, self.config.n_best, self.config.use_boundary, &kana_cuts, &hist)
+                    };
+                    if eos && kana_chars.len() >= PREDICT_MIN_KANA && self.config.predict > 0 {
+                        self.insert_predictions(&mut cands, &kana_chars, prev_rid);
+                    }
+                    let mut candidates: Vec<String> = cands.iter().map(|c| c.surface.clone()).collect();
+                    // the F8 / F9 forms follow the converter's own candidates
+                    let typed: String = self.buffer[start..end].iter().collect();
+                    for form in [Form::HalfKatakana, Form::FullRoman] {
+                        let surface = form_surface(form, &kana, &typed);
+                        if !candidates.contains(&surface) {
+                            candidates.push(surface);
+                        }
+                    }
                     let selected = self.choices.get(&run_index).copied().unwrap_or(0).min(candidates.len() - 1);
-                    let seg_ends = self.piece_segs(start, end, &kana, &cands[selected].segs);
+                    // a width form is one bunsetsu, like the plain kana candidates
+                    let one_bunsetsu = [SegEnd { kana: kana_chars.len(), chars: candidates[selected].chars().count() }];
+                    // bunsetsu the user re-chose replace theirs in the selected candidate
+                    let picked = cands.get(selected).zip(self.picks.get(&run_index)).map(|(c, p)| convert::with_picks(c, p));
+                    let shown: Option<&Candidate> = picked.as_ref().or(cands.get(selected));
+                    let ends: &[SegEnd] = shown.map_or(&one_bunsetsu, |c| &c.segs);
+                    let seg_ends = self.piece_segs(start, end, &kana, ends);
+                    let text = shown.map_or_else(|| candidates[selected].clone(), |c| c.surface.clone());
+                    let predicted_reading = shown.and_then(|c| c.reading.clone());
+                    let (seg_candidates, seg_selected, seg_kana) = match (self.seg_focus, shown) {
+                        (Some((run, k)), Some(c)) if run == run_index && c.segs.len() > 1 => {
+                            self.focused_segment_choices(c, k, &kana_chars, prev_rid, eos)
+                        }
+                        _ => (Vec::new(), 0, (0, 0)),
+                    };
                     pieces.push(Piece {
                         lang: Lang::Ja,
                         start,
                         end,
-                        text: candidates[selected].clone(),
+                        text,
                         kana,
                         candidates,
                         selected,
                         pending: false,
                         confidence: confidence(start, end),
                         segs: seg_ends,
+                        seg_candidates,
+                        seg_selected,
+                        seg_kana,
+                        predicted_reading,
                     });
                     prev_lang = Some(Lang::Ja);
                     prev_rid = pos.noun_general;
@@ -513,7 +714,148 @@ impl<'k> InputSession<'k> {
         let n = p.candidates.len() as isize;
         let cur = self.choices.get(&idx).copied().unwrap_or(0) as isize;
         self.choices.insert(idx, (((cur + step) % n + n) % n) as usize);
+        self.picks.remove(&idx);
         true
+    }
+
+    /// Put the dictionary's longer words that start with `kana` right after
+    /// the best candidate, as one-bunsetsu candidates of the typed span.
+    fn insert_predictions(&self, cands: &mut Vec<Candidate>, kana: &[char], run_left_rid: u16) {
+        let Some(best) = cands.first() else { return };
+        // the last bunsetsu of the best candidate is the word being typed;
+        // what came before it stays as it is
+        let Some(last) = best.segs.last() else { return };
+        let before = best.segs.len().checked_sub(2).map_or(SegEnd { kana: 0, chars: 0 }, |i| best.segs[i]);
+        if last.kana != kana.len() || last.kana - before.kana < PREDICT_MIN_KANA {
+            return;
+        }
+        let head: String = best.surface.chars().take(before.chars).collect();
+        let head_segs: Vec<SegEnd> = best.segs[..best.segs.len() - 1].to_vec();
+        // rank a wider pool by what the word costs after the word before it,
+        // then keep the first few; the word before the run's first bunsetsu
+        // is the run's own context, inside a run it is unknown (any noun)
+        let left_rid = if before.kana == 0 { run_left_rid } else { self.kb.pos().noun_general };
+        // the word before is known only for the run's first bunsetsu: the last one committed
+        let prev = if before.kana == 0 { self.last_word.as_deref() } else { None };
+        let prefix = &kana[before.kana..];
+        let noun = self.kb.pos().noun_general;
+        let hist = self.lock_history();
+        // (rank, surface, reading): the dictionary's words by what they cost, the
+        // learned words of the user too, each made cheaper by how often it was used
+        let mut pool: Vec<(i64, String, String)> = self
+            .kb
+            .completions(prefix, self.config.predict * PREDICT_POOL_FACTOR)
+            .into_iter()
+            .map(|c| {
+                let reading: Vec<char> = c.reading.chars().collect();
+                let rank = c.entry.cost as i64 + self.kb.connection(left_rid, c.entry.lid) as i64 - hist.score(&reading, c.entry.surface, prev);
+                (rank, c.entry.surface.to_string(), c.reading)
+            })
+            .collect();
+        for (reading, surface) in hist.completions(prefix) {
+            if pool.iter().any(|(_, s, _)| *s == surface) {
+                continue;
+            }
+            let chars: Vec<char> = reading.chars().collect();
+            let rank = HISTORY_ONLY_COST + self.kb.connection(left_rid, noun) as i64 - hist.score(&chars, &surface, prev);
+            pool.push((rank, surface, reading));
+        }
+        drop(hist);
+        pool.sort();
+        pool.truncate(self.config.predict);
+        let predicted: Vec<Candidate> = pool
+            .into_iter()
+            .map(|(_, surface, reading)| {
+                let word_chars = surface.chars().count();
+                (format!("{head}{surface}"), word_chars, reading)
+            })
+            .filter(|(surface, _, _)| !cands.iter().any(|k| &k.surface == surface))
+            .map(|(surface, word_chars, word_reading)| {
+                let mut segs = head_segs.clone();
+                segs.push(SegEnd { kana: kana.len(), chars: before.chars + word_chars });
+                let reading = format!("{}{word_reading}", kana[..before.kana].iter().collect::<String>());
+                Candidate { surface, cost: i64::MAX / 2, segs, reading: Some(reading) }
+            })
+            .collect();
+        let at = 1.min(cands.len());
+        cands.splice(at..at, predicted);
+    }
+
+    /// Candidates of bunsetsu `k` of `shown`, the candidate on display, with
+    /// the one on display marked and the bunsetsu's kana range.
+    fn focused_segment_choices(&self, shown: &Candidate, k: usize, kana: &[char], run_left_rid: u16, run_eos: bool) -> (Vec<String>, usize, (usize, usize)) {
+        let last = shown.segs.len() - 1;
+        let k = k.min(last);
+        let kana_from = if k == 0 { 0 } else { shown.segs[k - 1].kana };
+        let kana_to = shown.segs[k].kana;
+        let left_rid = if k == 0 { run_left_rid } else { self.kb.pos().noun_general };
+        let hist = self.lock_history();
+        let mut list = convert::segment_choices(self.kb, &kana[kana_from..kana_to], left_rid, run_eos && k == last, self.config.use_boundary, &hist);
+        drop(hist);
+        let chars: Vec<char> = shown.surface.chars().collect();
+        let chars_from = if k == 0 { 0 } else { shown.segs[k - 1].chars };
+        let current: String = chars[chars_from..shown.segs[k].chars].iter().collect();
+        let at = match list.iter().position(|s| *s == current) {
+            Some(i) => i,
+            None => {
+                list.insert(0, current);
+                0
+            }
+        };
+        (list, at, (kana_from, kana_to))
+    }
+
+    /// Tell the session which bunsetsu the front-end is on: the pieces then
+    /// carry that bunsetsu's own candidates (`seg_candidates`).
+    pub fn set_segment_focus(&mut self, run: usize, seg: usize) {
+        self.seg_focus = Some((run, seg));
+    }
+
+    /// Show `index` of the focused bunsetsu's candidates in place of its
+    /// surface, leaving the rest of the run as it is.  False when that
+    /// bunsetsu has no such candidate.
+    pub fn select_segment_candidate(&mut self, run: usize, seg: usize, index: usize) -> bool {
+        self.seg_focus = Some((run, seg));
+        let pieces = self.compose(true);
+        let Some(p) = pieces.iter().filter(|p| !p.candidates.is_empty()).nth(run) else { return false };
+        let Some(surface) = p.seg_candidates.get(index) else { return false };
+        let pick = SegmentPick { kana: p.seg_kana, surface: surface.clone() };
+        let list = self.picks.entry(run).or_default();
+        list.retain(|q| q.kana != pick.kana);
+        list.push(pick);
+        true
+    }
+
+    /// Step the focused bunsetsu through its candidates, wrapping round.
+    pub fn next_segment_candidate(&mut self, run: usize, seg: usize, step: isize) -> bool {
+        self.seg_focus = Some((run, seg));
+        let pieces = self.compose(true);
+        let Some(p) = pieces.iter().filter(|p| !p.candidates.is_empty()).nth(run) else { return false };
+        let n = p.seg_candidates.len() as isize;
+        if n == 0 {
+            return false;
+        }
+        let next = (((p.seg_selected as isize + step) % n + n) % n) as usize;
+        self.select_segment_candidate(run, seg, next)
+    }
+
+    /// Select the width `form` of the `run`-th piece that has candidates.
+    /// False when that piece is not a Japanese run.
+    pub fn select_form(&mut self, run: isize, form: Form) -> bool {
+        let pieces = self.compose(true);
+        let runs: Vec<&Piece> = pieces.iter().filter(|p| !p.candidates.is_empty()).collect();
+        let idx = if run < 0 { runs.len() as isize + run } else { run } as usize;
+        let Some(p) = runs.get(idx).filter(|p| p.lang == Lang::Ja) else { return false };
+        let typed: String = self.buffer[p.start..p.end].iter().collect();
+        let surface = form_surface(form, &p.kana, &typed);
+        match p.candidates.iter().position(|c| *c == surface) {
+            Some(index) => {
+                self.choices.insert(idx, index);
+                self.picks.remove(&idx);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn select_candidate(&mut self, run: isize, index: usize) -> bool {
@@ -523,6 +865,7 @@ impl<'k> InputSession<'k> {
         match runs.get(idx) {
             Some(p) if index < p.candidates.len() => {
                 self.choices.insert(idx, index);
+                self.picks.remove(&idx);
                 true
             }
             _ => false,
@@ -535,6 +878,8 @@ impl<'k> InputSession<'k> {
     /// the weights towards the corrected path.
     pub fn feedback(&mut self, token: &str, lang: Lang) {
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
         if self.learning_paused {
             return;
         }
@@ -545,6 +890,8 @@ impl<'k> InputSession<'k> {
             Lang::Neutral => {}
         }
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
     }
 
     /// Force the language of keystrokes [start, end) for this composition
@@ -585,6 +932,8 @@ impl<'k> InputSession<'k> {
         }
         self.nudge_pending = self.nudged.iter().any(|&n| n);
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
     }
 
     /// Learn the boundary adjustments made since the last settle, once.
@@ -706,6 +1055,9 @@ impl<'k> InputSession<'k> {
         self.settle_nudges();
         let a = self.analyze_final();
         let pieces = self.compose_from(&a);
+        if !self.learning_paused {
+            self.record_history(&pieces);
+        }
         if !self.buffer.is_empty() {
             self.ctx = a.end_context;
         }
@@ -714,6 +1066,8 @@ impl<'k> InputSession<'k> {
         self.nudged.clear();
         self.cuts.clear();
         self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
         self.after_lang = None;
         pieces
     }

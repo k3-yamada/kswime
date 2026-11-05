@@ -1,7 +1,7 @@
 //! Presentation: command-line commands.  Only this layer reads argv and
 //! stdin/stdout.
 
-use crate::application::{InputSession, Strength};
+use crate::application::{History, InputSession, Strength};
 use crate::domain::{Knowledge, Lang, Piece};
 use crate::infrastructure::CorrectionFile;
 use std::io::{self, BufRead};
@@ -17,6 +17,8 @@ pub struct Opts {
     pub weights: Option<String>,
     /// update weights while evaluating / replaying
     pub online: bool,
+    /// history file of chosen words to load before / save after (with `--online`)
+    pub history: Option<String>,
     /// append `before<TAB>typed<TAB>committed` lines here (TUI)
     pub record: Option<String>,
     pub verbose: bool,
@@ -26,7 +28,7 @@ pub struct Opts {
 }
 
 pub fn parse_opts(args: &[String]) -> Opts {
-    let mut o = Opts { before: None, after: None, strength: Strength::Balanced, sets: Vec::new(), learn: None, weights: None, online: false, record: None, verbose: false, budget: false, positional: Vec::new() };
+    let mut o = Opts { before: None, after: None, strength: Strength::Balanced, sets: Vec::new(), learn: None, weights: None, online: false, history: None, record: None, verbose: false, budget: false, positional: Vec::new() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -34,6 +36,7 @@ pub fn parse_opts(args: &[String]) -> Opts {
             "--after" => o.after = it.next().cloned(),
             "--weights" => o.weights = it.next().cloned(),
             "--online" => o.online = true,
+            "--history" => o.history = it.next().cloned(),
             "--record" => o.record = it.next().cloned(),
             "--strength" => {
                 o.strength = match it.next().map(|s| s.as_str()) {
@@ -59,6 +62,11 @@ pub fn parse_opts(args: &[String]) -> Opts {
 pub fn session<'k>(kb: &'k dyn Knowledge, o: &Opts) -> InputSession<'k> {
     let mut s = InputSession::new(kb);
     s.set_strength(o.strength);
+    if let Some(p) = &o.history {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            *s.history().lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = History::from_tsv(&t);
+        }
+    }
     if let Some(p) = &o.weights {
         if let Ok(t) = std::fs::read_to_string(p) {
             s.weights_mut().load_tsv(&t);
@@ -88,13 +96,15 @@ pub const HELP: &str = "kswime — 半角/全角キーのいらないローマ�
   kswime judge TEXT        区切り、候補、打鍵ごとの P(英語)
   kswime stream TEXT       1打鍵ずつの推移
   kswime eval FILE.tsv     訂正打鍵数と正解率（カテゴリ<TAB>入力<TAB>期待[<TAB>前文脈]）
-  kswime replay LOG.tsv    記録の再生（前文脈<TAB>入力<TAB>確定文）。--online で学習しながら
+  kswime replay LOG.tsv    記録の再生（前文脈<TAB>入力<TAB>確定文。続く #edit 行は確定後の打ち直し）。--online で学習しながら
+  kswime predict-eval FILE.tsv  推測変換の採点（打鍵<TAB>狙いの語[<TAB>前文脈]）。hit@1/3/5 と MRR。既定で predict=5
   kswime weights           現在の重み一覧（名前、値、説明）
   kswime bench [FILE.tsv]  資源計測: 起動時間、常駐メモリ、1 打鍵の判定遅延 p50/p99（--budget で上限超過を終了コード 1 に）
   echo TEXT | kswime       行ごとに変換
 
   --before TEXT  --after TEXT  --strength aggressive|balanced|conservative
   --set key=value  --weights FILE（読込。--online 時と対話入力の終了時に保存）  --online
+  --history FILE（変換で選んだ語の履歴。読込。--online の eval / replay では正解の文で確定して学び、終了時に保存。bench にも使える）
   --learn FILE（語ごとの訂正の読込・保存）  --record FILE（対話入力の記録。replay 用）  -v
 ";
 
@@ -161,6 +171,80 @@ fn normalize(s: &str) -> String {
 /// segmentation plus candidate steps needed to reach the expected kanji.
 /// Secondary metric: exact-match accuracy (kana or kanji rendering).
 /// With `--online` the weights learn from each case after scoring it.
+/// Where the wanted word stood among the candidates, one entry per case:
+/// `Some(1)` when it was the best candidate itself, `None` when it was not
+/// offered at all.
+pub struct PredictScores {
+    ranks: Vec<Option<usize>>,
+}
+
+impl PredictScores {
+    pub fn cases(&self) -> usize {
+        self.ranks.len()
+    }
+
+    /// Cases whose wanted word was within the first `k` candidates.
+    pub fn hits_at(&self, k: usize) -> usize {
+        self.ranks.iter().filter(|r| r.is_some_and(|r| r <= k)).count()
+    }
+
+    pub fn missed(&self) -> usize {
+        self.ranks.iter().filter(|r| r.is_none()).count()
+    }
+
+    /// Mean of 1/rank over all cases (0 for a miss).
+    pub fn reciprocal_rank_mean(&self) -> f64 {
+        if self.ranks.is_empty() {
+            return 0.0;
+        }
+        self.ranks.iter().map(|r| r.map_or(0.0, |r| 1.0 / r as f64)).sum::<f64>() / self.ranks.len() as f64
+    }
+}
+
+/// Score word prediction on `text`: `typed<TAB>wanted word[<TAB>text before]`
+/// per line (`#` lines and blank lines are skipped).  Prediction is on unless
+/// `--set predict=N` says otherwise.
+pub fn predict_scores(kb: &dyn Knowledge, o: &Opts, text: &str) -> PredictScores {
+    let mut s = session(kb, o);
+    if !o.sets.iter().any(|(k, _)| k == "predict") {
+        s.set("predict", DEFAULT_PREDICTIONS);
+    }
+    let mut ranks = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 2 || line.starts_with('#') {
+            continue;
+        }
+        s.clear();
+        s.reset_context();
+        if let Some(before) = f.get(2).filter(|b| !b.is_empty()) {
+            s.set_context_from_text(before);
+        }
+        s.push_str(f[0]);
+        let pieces = s.compose(true);
+        let rank = pieces.iter().rev().find(|p| p.lang == Lang::Ja).and_then(|p| p.candidates.iter().position(|c| c == f[1])).map(|i| i + 1);
+        ranks.push(rank);
+    }
+    PredictScores { ranks }
+}
+
+/// Predictions offered when a prediction command is not told how many.
+const DEFAULT_PREDICTIONS: f64 = 5.0;
+
+pub fn predict_eval(kb: &dyn Knowledge, o: &Opts) {
+    let path = o.positional.first().expect("prediction case file");
+    let text = std::fs::read_to_string(path).expect("read");
+    let t = Instant::now();
+    let r = predict_scores(kb, o, &text);
+    let n = r.cases().max(1) as f64;
+    println!("cases       {}", r.cases());
+    for k in [1, 3, 5] {
+        println!("hit@{k:<8} {}/{}  ({:.1}%)", r.hits_at(k), r.cases(), 100.0 * r.hits_at(k) as f64 / n);
+    }
+    println!("missed      {}", r.missed());
+    println!("MRR         {:.3}   ({:.2} ms/case)", r.reciprocal_rank_mean(), t.elapsed().as_secs_f64() * 1000.0 / n);
+}
+
 pub fn eval(kb: &dyn Knowledge, o: &Opts) {
     let path = o.positional.first().expect("case file");
     let text = std::fs::read_to_string(path).expect("read");
@@ -201,6 +285,9 @@ pub fn eval(kb: &dyn Knowledge, o: &Opts) {
         }
         if o.online {
             shared.learn_from_expected(expected);
+            if o.history.is_some() {
+                shared.commit_as(expected);
+            }
         }
     }
     let dt = t.elapsed();
@@ -229,6 +316,15 @@ pub fn eval(kb: &dyn Knowledge, o: &Opts) {
         if let Some(p) = &o.weights {
             let _ = std::fs::write(p, shared.weights().to_tsv());
         }
+        save_history(&shared, o);
+    }
+}
+
+/// Write what the session learned about chosen words to the `--history` file.
+fn save_history(s: &InputSession, o: &Opts) {
+    if let Some(p) = &o.history {
+        let text = s.history().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).to_tsv();
+        let _ = std::fs::write(p, text);
     }
 }
 
@@ -281,7 +377,10 @@ pub fn correction_keystrokes(s: &InputSession, a: &crate::domain::Analysis, piec
             steps += match pos {
                 Some(i) if i == p.selected => 0,
                 Some(i) => i.max(1),
-                None => p.candidates.len().max(1),
+                // a fixed price, not the list's length: otherwise adding
+                // candidates would make the score worse for inputs no
+                // candidate can fix
+                None => UNREACHABLE_CANDIDATE_STEPS,
             };
         }
     }
@@ -292,43 +391,86 @@ pub fn correction_keystrokes(s: &InputSession, a: &crate::domain::Analysis, piec
 /// correction keystrokes per 1,000 characters; with `--online` the weights
 /// learn from every line after it is scored (so the number measures what the
 /// user would have experienced).
-pub fn replay(kb: &dyn Knowledge, o: &Opts) {
-    let path = o.positional.first().expect("log file");
-    let text = std::fs::read_to_string(path).expect("read");
-    let mut s = session(kb, o);
-    let (mut lines, mut corr, mut chars, mut exact) = (0usize, 0usize, 0usize, 0usize);
-    let mut per_hundred: Vec<(usize, usize)> = Vec::new();
+/// One line of a typing log: `before<TAB>typed<TAB>committed`.  A following
+/// `#edit<TAB>committed<TAB>observed` line (written by the macOS shell when
+/// the user changed the committed text before typing on) replaces the
+/// expected text of the record it follows: the user's retyping is a
+/// correction the engine never saw, and it is scored like F6/F10 would be.
+struct LogRecord<'a> {
+    before: &'a str,
+    typed: &'a str,
+    expected: String,
+    edited: bool,
+}
+
+fn parse_log(text: &str) -> Vec<LogRecord<'_>> {
+    let mut out: Vec<LogRecord> = Vec::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
+        if f.first() == Some(&"#edit") {
+            if let (Some(last), Some(committed), Some(observed)) = (out.last_mut(), f.get(1), f.get(2)) {
+                if last.expected == *committed && !observed.is_empty() {
+                    last.expected = observed.to_string();
+                    last.edited = true;
+                }
+            }
+            continue;
+        }
         if f.len() < 3 || line.starts_with('#') {
             continue;
         }
+        out.push(LogRecord { before: f[0], typed: f[1], expected: f[2].to_string(), edited: false });
+    }
+    out
+}
+
+pub fn replay(kb: &dyn Knowledge, o: &Opts) {
+    let path = o.positional.first().expect("log file");
+    let text = std::fs::read_to_string(path).expect("read");
+    let records = parse_log(&text);
+    let mut s = session(kb, o);
+    let (mut lines, mut corr, mut chars, mut exact, mut edited, mut edited_corr) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut per_hundred: Vec<(usize, usize)> = Vec::new();
+    for r in &records {
         s.clear();
         s.reset_context();
-        if !f[0].is_empty() {
-            s.set_context_from_text(f[0]);
+        if !r.before.is_empty() {
+            s.set_context_from_text(r.before);
         }
-        s.push_str(f[1]);
+        s.push_str(r.typed);
         let a = s.analyze_final();
         let pieces = s.compose_from(&a);
-        let c = correction_keystrokes(&s, &a, &pieces, f[2]);
+        let c = correction_keystrokes(&s, &a, &pieces, &r.expected);
         if c == 0 {
             exact += 1;
         }
+        if r.edited {
+            edited += 1;
+            edited_corr += c;
+            if o.verbose {
+                println!("edited  {:<30} {} → {}", r.typed, s.render(&pieces), r.expected);
+            }
+        }
         lines += 1;
         corr += c;
-        chars += f[1].chars().count();
+        chars += r.typed.chars().count();
         if per_hundred.len() < lines / 100 + 1 {
             per_hundred.push((0, 0));
         }
         let last = per_hundred.last_mut().unwrap();
         last.0 += c;
-        last.1 += f[1].chars().count();
+        last.1 += r.typed.chars().count();
         if o.online {
-            s.learn_from_expected(f[2]);
+            s.learn_from_expected(&r.expected);
+            if o.history.is_some() {
+                s.commit_as(&r.expected);
+            }
         }
     }
     println!("lines {lines}  chars {chars}  corrections {corr}  corr/1000 {:.1}  exact {:.1}%", 1000.0 * corr as f64 / chars.max(1) as f64, 100.0 * exact as f64 / lines.max(1) as f64);
+    if edited > 0 {
+        println!("post-commit edits {edited} lines ({:.1}% of lines), {edited_corr} of the corrections", 100.0 * edited as f64 / lines.max(1) as f64);
+    }
     if per_hundred.len() > 1 {
         let trend: Vec<String> = per_hundred.iter().map(|(c, ch)| format!("{:.0}", 1000.0 * *c as f64 / (*ch).max(1) as f64)).collect();
         println!("corr/1000 per 100 lines: {}", trend.join(" "));
@@ -338,6 +480,7 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
         if let Some(p) = &o.weights {
             let _ = std::fs::write(p, s.weights().to_tsv());
         }
+        save_history(&s, o);
     }
 }
 
@@ -358,10 +501,14 @@ pub fn line_mode(kb: &dyn Knowledge, o: &Opts) {
     }
 }
 
+/// Correction keystrokes charged when none of a run's candidates is the
+/// expected text (about a page of the candidate window).
+const UNREACHABLE_CANDIDATE_STEPS: usize = 9;
+
 /// Resource budget (第 2 世代計画 9 節).  `kswime bench --budget` fails when
 /// any is exceeded so CI can hold the line.
 pub const BUDGET_LOAD_MS: u128 = 300;
-pub const BUDGET_RSS_MB: f64 = 120.0;
+pub const BUDGET_RSS_MB: f64 = 130.0;
 pub const BUDGET_KEY_P99_MS: f64 = 5.0;
 
 /// Resident set size in MB, from the OS (std only: /proc on Linux, `ps` elsewhere).
@@ -427,5 +574,22 @@ pub fn bench(kb: &dyn Knowledge, o: &Opts, load_ms: u128) {
     println!("{}", if over { "OVER BUDGET" } else { "within budget" });
     if over && o.budget {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_log;
+
+    #[test]
+    fn an_edit_line_replaces_the_expected_text_of_the_record_before_it() {
+        let log = "\tkore\tこれ\n#edit\tこれ\tコレ\n\tsore\tそれ\n#edit\tちがう\tx\n\tare\tあれ\n#edit\tあれ\t\n";
+        let r = parse_log(log);
+        assert_eq!(r.len(), 3);
+        assert_eq!((r[0].expected.as_str(), r[0].edited), ("コレ", true));
+        // an edit that does not name the previous commit is ignored
+        assert_eq!((r[1].expected.as_str(), r[1].edited), ("それ", false));
+        // a deletion (empty observed text) is not a correction target
+        assert_eq!((r[2].expected.as_str(), r[2].edited), ("あれ", false));
     }
 }

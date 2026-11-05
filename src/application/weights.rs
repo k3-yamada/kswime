@@ -51,7 +51,7 @@ features! {
     EN_OOV_LETTER    = 8,  Indicator, 400.0,  "per letter of an OOV English token";
     JA_UNKNOWN_FLAG  = 9,  Indicator, 7000.0, "a kana run not in the lexicon";
     JA_UNKNOWN_KANA  = 10, Indicator, 2000.0, "per kana of an unknown run";
-    SWITCH_JA_EN     = 11, Indicator, 1800.0, "Japanese followed by English";
+    SWITCH_JA_EN     = 11, Indicator, 2200.0, "Japanese followed by English";
     SWITCH_EN_JA     = 12, Indicator, 1800.0, "English followed by Japanese";
     EN_CONTINUE      = 13, Indicator, 2000.0, "English followed by English";
     EN_BIAS          = 14, Indicator, 0.0,    "global prior per English token (strength setting)";
@@ -126,11 +126,16 @@ impl Weights {
         sparse.iter().map(|(i, v)| self.w[*i as usize] * v).sum()
     }
 
-    /// `name<TAB>value` lines, one per feature.
+    /// `name<TAB>value` lines for the weights that differ from the defaults.
+    /// Writing every weight would pin the defaults of the build that saved
+    /// the file, and a later change of a default would never reach a user
+    /// who has saved weights; `load_tsv` leaves the missing ones at default.
     pub fn to_tsv(&self) -> String {
         let mut s = String::new();
         for (i, n) in FEATURE_NAMES.iter().enumerate() {
-            let _ = writeln!(s, "{n}\t{}", self.w[i]);
+            if self.w[i] != FEATURE_INIT[i] {
+                let _ = writeln!(s, "{n}\t{}", self.w[i]);
+            }
         }
         s
     }
@@ -160,6 +165,10 @@ pub struct Config {
     pub use_boundary: bool,
     /// Number of conversion candidates to produce.
     pub n_best: usize,
+    /// Words offered as predictions (longer words that start with the kana
+    /// typed so far) right after the best candidate of the last Japanese run;
+    /// 0 turns prediction off.
+    pub predict: usize,
 }
 
 impl Default for Config {
@@ -173,6 +182,7 @@ impl Default for Config {
             temperature: 1.0,
             use_boundary: true,
             n_best: 8,
+            predict: 0,
         }
     }
 }

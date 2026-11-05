@@ -40,6 +40,22 @@ pub trait JapaneseLexicon {
     /// Entries whose reading is a prefix of `kana`, as (reading length, entry).
     fn prefixes(&self, kana: &[char], max_len: usize) -> Vec<(usize, &JaEntry<'_>)>;
     fn max_reading_len(&self) -> usize;
+    /// Words whose reading starts with `prefix` and is longer than it,
+    /// cheapest first, one per surface, at most `limit` (word completion).
+    /// A reading that carries the prefix's last kana on into a small kana
+    /// (ぎ → ぎょ) is another sound, not a continuation, and is left out.
+    /// A lexicon that cannot enumerate by prefix offers none.
+    fn completions(&self, prefix: &[char], limit: usize) -> Vec<Completion<'_>> {
+        let _ = (prefix, limit);
+        Vec::new()
+    }
+}
+
+/// A word offered by completion, with the full reading it was found under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion<'a> {
+    pub reading: String,
+    pub entry: &'a JaEntry<'a>,
 }
 
 /// POS ids the use cases refer to by role.

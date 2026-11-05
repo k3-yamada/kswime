@@ -20,6 +20,7 @@ fn main() {
         "stream" => cli::stream(&model, &cli::parse_opts(&args[1..])),
         "eval" => cli::eval(&model, &cli::parse_opts(&args[1..])),
         "replay" => cli::replay(&model, &cli::parse_opts(&args[1..])),
+        "predict-eval" => cli::predict_eval(&model, &cli::parse_opts(&args[1..])),
         "weights" => cli::weights(&model, &cli::parse_opts(&args[1..])),
         "bench" => cli::bench(&model, &cli::parse_opts(&args[1..]), load_ms),
         "" | "tui" => {

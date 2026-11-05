@@ -55,13 +55,24 @@ final class KswimeInputController: IMKInputController {
         return lastPieces[..<piece].filter { !$0.candidates.isEmpty }.count
     }
 
-    private func beginEditing(_ client: IMKTextInput) {
+    /// Where the focus lands when editing begins.  Space and Tab convert from
+    /// the first Japanese word, as Japanese IMEs do; the arrow keys and the
+    /// F keys start at the last word, so Left steps back from the end.
+    private enum EditStart { case first, last }
+
+    private func beginEditing(_ client: IMKTextInput, start: EditStart = .last) {
         if !candidateMode {
             candidateMode = true
             render(client)   // final judgement; piece indexes may change
-            focus = focusedIndex
-            // the default is the last word, and in it the last bunsetsu
-            segFocus = focus.map { max(0, lastPieces[$0].segments.count - 1) } ?? 0
+            switch start {
+            case .first:
+                focus = lastPieces.firstIndex(where: { $0.lang == .japanese }) ?? focusedIndex
+                segFocus = 0
+            case .last:
+                // the last word, and in it the last bunsetsu
+                focus = focusedIndex
+                segFocus = focus.map { max(0, lastPieces[$0].segments.count - 1) } ?? 0
+            }
         }
     }
 
@@ -88,10 +99,22 @@ final class KswimeInputController: IMKInputController {
         render(client)
     }
 
-    private func cycleCandidate(_ step: Int, _ client: IMKTextInput) {
-        beginEditing(client)
+    /// A Japanese piece with several bunsetsu offers each bunsetsu's own
+    /// candidates; a piece with one keeps the whole-run list (which also has
+    /// the kana, katakana and width forms).
+    private func hasBunsetsuCandidates(_ piece: Int) -> Bool {
+        lastPieces[piece].lang == .japanese && lastPieces[piece].segments.count > 1
+    }
+
+    private func cycleCandidate(_ step: Int, _ client: IMKTextInput, start: EditStart = .last) {
+        beginEditing(client, start: start)
         guard let i = focusedIndex, let run = runIndex(of: i) else { render(client); return }
-        engine.nextCandidate(run: run, step: step)
+        if hasBunsetsuCandidates(i) {
+            // several bunsetsu: step only the focused one, not the whole run
+            engine.nextSegmentCandidate(run: run, seg: currentSeg(i), step: step)
+        } else {
+            engine.nextCandidate(run: run, step: step)
+        }
         render(client)
     }
 
@@ -148,7 +171,30 @@ final class KswimeInputController: IMKInputController {
         engine.setStrength(Settings.shared.strength)
         engine.importCorrections(Settings.shared.loadCorrections())
         engine.importWeights(Settings.shared.loadWeights())
+        engine.setUserDictionary(Settings.shared.loadUserDictionary())
+        applyPrediction()
+        Settings.shared.loadHistoryOnce(into: engine)
         engine.setLearningPaused(Settings.shared.secretMode)
+    }
+
+    /// Commits since the history was last written; an IME can be ended without
+    /// a deactivate, so it is also saved every so often.
+    private static var commitsSinceHistorySave = 0
+    private static let commitsPerHistorySave = 50
+
+    /// Write the shared history to its file (not while secret mode is on:
+    /// nothing was learned, and the file stays as it was).
+    private func saveHistory() {
+        guard !Settings.shared.secretMode else { return }
+        KswimeInputController.commitsSinceHistorySave = 0
+        Settings.shared.saveHistory(engine.historyTSV)
+    }
+
+    /// How many predicted words to offer (0 = prediction off).
+    private static let predictionCount = 5.0
+
+    private func applyPrediction() {
+        engine.setParam("predict", Settings.shared.predictive ? KswimeInputController.predictionCount : 0)
     }
 
     /// Generation of the learned data this controller's engine was loaded from.
@@ -170,6 +216,40 @@ final class KswimeInputController: IMKInputController {
     /// local typing log (off unless the user enables it in the menu).
     private var lastBefore = ""
 
+    /// The last commit, until the next composition starts: what was inserted
+    /// and where the caret stood right after.  When the next composition
+    /// begins, the text now standing in that place is compared with it; a
+    /// difference is the user's post-commit edit (retyping instead of F6/F10)
+    /// and goes to the typing log as `#edit`, so the replay measures the
+    /// corrections the engine never saw.
+    private struct LastCommit { let text: String; let caretAfter: Int }
+    private var lastCommit: LastCommit?
+
+    private func noteCommit(_ text: String, _ client: IMKTextInput) {
+        guard Settings.shared.recordTyping, !Settings.shared.secretMode, !text.isEmpty else { lastCommit = nil; return }
+        let sel = client.selectedRange()
+        guard sel.location != NSNotFound else { lastCommit = nil; return }
+        lastCommit = LastCommit(text: text, caretAfter: sel.location)
+    }
+
+    /// Called when a new composition starts with nothing marked.
+    private func detectPostCommitEdit(_ client: IMKTextInput) {
+        guard let lc = lastCommit else { return }
+        lastCommit = nil
+        let sel = client.selectedRange()
+        guard sel.location != NSNotFound, sel.length == 0 else { return }
+        let len = lc.text.utf16.count
+        let start = lc.caretAfter - len
+        // The caret must still be near the end of the committed text: a move
+        // elsewhere (or a long direct-mode run) makes the comparison meaningless.
+        let delta = sel.location - lc.caretAfter
+        guard start >= 0, sel.location >= start, delta >= -len, delta <= len + 10 else { return }
+        guard let observed = client.attributedSubstring(from: NSRange(location: start, length: sel.location - start))?.string else { return }
+        if observed != lc.text {
+            Settings.shared.appendEdit(committed: lc.text, observed: observed)
+        }
+    }
+
     // MARK: - IMK lifecycle
 
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -183,12 +263,16 @@ final class KswimeInputController: IMKInputController {
             mode = .direct
         }
         engine.setStrength(Settings.shared.strength)
+        // pick up edits of the user dictionary without restarting the IME
+        engine.setUserDictionary(Settings.shared.loadUserDictionary())
+        applyPrediction()
         syncSharedLearningState()
     }
 
     override func deactivateServer(_ sender: Any!) {
         syncSharedLearningState()
         commitIfNeeded()
+        saveHistory()
         panel.hide()
         // Nothing is learned in secret mode, so there is nothing new to save;
         // skipping also keeps a stale engine from overwriting the files.
@@ -229,6 +313,7 @@ final class KswimeInputController: IMKInputController {
         m.addItem(item("判定: 日本語寄り", #selector(menuStrength(_:)), checked: s == 2, tag: 2))
         m.addItem(NSMenuItem.separator())
         m.addItem(item("候補を入力中も表示", #selector(menuLiveCandidates), checked: Settings.shared.liveCandidates))
+        m.addItem(item("推測変換（長い語を候補に足す）", #selector(menuPredictive), checked: Settings.shared.predictive))
         m.addItem(item("なぜこの判定か (Ctrl+E 相当)", #selector(menuExplain)))
         m.addItem(NSMenuItem.separator())
         m.addItem(item("シークレットモード（学習・記録を一時停止）", #selector(menuSecret), checked: Settings.shared.secretMode))
@@ -239,6 +324,7 @@ final class KswimeInputController: IMKInputController {
             m.addItem(item("このアプリでは常に英数 (\(bundle))", #selector(menuDirectApp), checked: direct))
         }
         m.addItem(NSMenuItem.separator())
+        m.addItem(item("ユーザー辞書を開く（読み⇥表記）", #selector(menuOpenUserDictionary)))
         m.addItem(item("設定フォルダを開く", #selector(menuOpenFolder)))
         m.addItem(item("Kswime エンジン \(Engine.version)", #selector(menuNoop)))
         return m
@@ -250,6 +336,10 @@ final class KswimeInputController: IMKInputController {
         engine.setStrength(Settings.shared.strength)
     }
     @objc private func menuLiveCandidates() { Settings.shared.liveCandidates.toggle() }
+    @objc private func menuPredictive() {
+        Settings.shared.predictive.toggle()
+        applyPrediction()
+    }
     @objc private func menuDirectApp() {
         guard let bundle = client()?.bundleIdentifier() else { return }
         var apps = Settings.shared.directApps
@@ -257,6 +347,16 @@ final class KswimeInputController: IMKInputController {
         Settings.shared.directApps = apps
     }
     @objc private func menuOpenFolder() { NSWorkspace.shared.open(Settings.shared.directory) }
+    @objc private func menuOpenUserDictionary() {
+        Settings.shared.prepareUserDictionary()
+        let url = Settings.shared.userDictionaryURL
+        // a .tsv would open in a spreadsheet by default; a text editor keeps the tabs
+        if let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") {
+            NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
     @objc private func menuRecord() { Settings.shared.recordTyping.toggle() }
     @objc private func menuSecret() {
         Settings.shared.secretMode.toggle()
@@ -264,6 +364,9 @@ final class KswimeInputController: IMKInputController {
     }
     @objc private func menuErase() {
         Settings.shared.eraseLearning()
+        // the history is shared by every engine, so it is erased here, once;
+        // the controllers that notice the erase later reset only their own learning
+        engine.clearHistory()
         syncSharedLearningState()
     }
     @objc private func menuExplain() {
@@ -311,6 +414,14 @@ final class KswimeInputController: IMKInputController {
             return true
         case kVK_Escape:
             guard !engine.isEmpty else { return false }
+            if candidateMode {
+                // first Esc: back to the converter's own choices, out of editing
+                revertCandidates()
+                candidateMode = false
+                focus = nil
+                render(client)
+                return true
+            }
             engine.clear()
             candidateMode = false
             focus = nil
@@ -327,11 +438,10 @@ final class KswimeInputController: IMKInputController {
             render(client)
             return true
         case kVK_Tab:
-            guard !engine.isEmpty, lastPieces.contains(where: { $0.candidates.count > 1 }) else {
-                if !engine.isEmpty { commitIfNeeded() }
-                return false
-            }
-            cycleCandidate(flags.contains(.shift) ? -1 : 1, client)
+            // Tab never commits: it opens the candidates like Space, even while
+            // the tail is undecided, and goes on to the next one
+            guard !engine.isEmpty else { return false }
+            cycleCandidate(flags.contains(.shift) ? -1 : 1, client, start: .first)
             return true
         case kVK_DownArrow where !engine.isEmpty:
             cycleCandidate(1, client)
@@ -373,6 +483,10 @@ final class KswimeInputController: IMKInputController {
             return selectHiragana(client)
         case kVK_F7:
             return selectKatakana(client)
+        case kVK_F8:
+            return selectForm(.halfKatakana, client)
+        case kVK_F9:
+            return selectForm(.fullRoman, client)
         case kVK_F10:
             return forceFocusedLanguage(.english, client)
         case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown:
@@ -398,8 +512,13 @@ final class KswimeInputController: IMKInputController {
                 return true
             }
             if let d = Int(chars), (1...9).contains(d), let i = focusedIndex, let run = runIndex(of: i) {
-                let selected = lastPieces[i].selected
-                engine.selectCandidate(run: run, index: (selected / 9) * 9 + d - 1)
+                if hasBunsetsuCandidates(i), !lastPieces[i].segCandidates.isEmpty {
+                    let selected = lastPieces[i].segSelected
+                    engine.selectSegmentCandidate(run: run, seg: currentSeg(i), index: (selected / 9) * 9 + d - 1)
+                } else {
+                    let selected = lastPieces[i].selected
+                    engine.selectCandidate(run: run, index: (selected / 9) * 9 + d - 1)
+                }
                 render(client)
                 return true
             }
@@ -417,12 +536,13 @@ final class KswimeInputController: IMKInputController {
             // always inserts a space.
             let decided = engine.compose(final: true)
             if decided.last(where: { $0.lang != .neutral })?.lang == .japanese {
-                beginEditing(client)
+                beginEditing(client, start: .first)
                 return true
             }
         }
 
         if engine.isEmpty {
+            detectPostCommitEdit(client)
             let (before, after) = surroundingText(client)
             lastBefore = before
             engine.setContext(before: before)
@@ -436,6 +556,10 @@ final class KswimeInputController: IMKInputController {
     // MARK: - Rendering
 
     private func render(_ client: IMKTextInput) {
+        // the engine fills a piece's bunsetsu candidates for the bunsetsu in focus
+        if candidateMode, let i = focusedIndex, let run = runIndex(of: i), hasBunsetsuCandidates(i) {
+            engine.setSegmentFocus(run: run, seg: currentSeg(i))
+        }
         let pieces = engine.compose(final: candidateMode)
         lastPieces = pieces
         if pieces.isEmpty {
@@ -501,7 +625,10 @@ final class KswimeInputController: IMKInputController {
                     }
                 }
             }
-            panel.show(candidates: pieces[idx].candidates, selected: pieces[idx].selected, caret: rect,
+            // in candidate mode a piece of several bunsetsu lists the focused bunsetsu's own candidates
+            let bunsetsuList = candidateMode && !pieces[idx].segCandidates.isEmpty
+            panel.show(candidates: bunsetsuList ? pieces[idx].segCandidates : pieces[idx].candidates,
+                       selected: bunsetsuList ? pieces[idx].segSelected : pieces[idx].selected, caret: rect,
                        level: NSWindow.Level(rawValue: Int(client.windowLevel()) + 1), title: title)
         } else {
             panel.hide()
@@ -521,6 +648,9 @@ final class KswimeInputController: IMKInputController {
         client.setMarkedText(NSAttributedString(string: ""), selectionRange: NSRange(location: 0, length: 0), replacementRange: notFound)
         client.insertText(text, replacementRange: notFound)
         panel.hide()
+        noteCommit(text, client)
+        KswimeInputController.commitsSinceHistorySave += 1
+        if KswimeInputController.commitsSinceHistorySave >= KswimeInputController.commitsPerHistorySave { saveHistory() }
     }
 
     private func toggleLastLanguage() {
@@ -562,6 +692,27 @@ final class KswimeInputController: IMKInputController {
             render(client)
         }
         return true
+    }
+
+    /// F8 / F9: the focused Japanese word in half-width katakana / the typed
+    /// keystrokes in full-width alphanumerics.  The engine offers both as the
+    /// last candidates of a Japanese run.
+    private func selectForm(_ form: Engine.Form, _ client: IMKTextInput) -> Bool {
+        guard !engine.isEmpty else { return false }
+        beginEditing(client)
+        guard let i = focusedIndex, lastPieces[i].lang == .japanese, let run = runIndex(of: i) else { return true }
+        engine.selectForm(run: run, form)
+        render(client)
+        return true
+    }
+
+    /// Esc while editing: every run goes back to the converter's first choice.
+    private func revertCandidates() {
+        var run = 0
+        for piece in lastPieces where !piece.candidates.isEmpty {
+            if piece.selected != 0 { engine.selectCandidate(run: run, index: 0) }
+            run += 1
+        }
     }
 
     /// F7: the focused Japanese word in katakana.

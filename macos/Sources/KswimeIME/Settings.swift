@@ -25,6 +25,13 @@ final class Settings {
         set { dict["directApps"] = newValue; save() }
     }
 
+    /// Offer longer words that start with the kana typed so far as candidates
+    /// (prediction), right after the best one.
+    var predictive: Bool {
+        get { dict["predictive"] as? Bool ?? false }
+        set { dict["predictive"] = newValue; save() }
+    }
+
     /// Show the candidate window while typing (not only after Space).
     var liveCandidates: Bool {
         get { dict["liveCandidates"] as? Bool ?? false }
@@ -61,6 +68,50 @@ final class Settings {
         try? text.write(to: correctionsURL, atomically: true, encoding: .utf8)
     }
 
+    /// The user's own words, one `reading<TAB>surface` per line.
+    var userDictionaryURL: URL { directory.appendingPathComponent("user-dictionary.tsv") }
+
+    private static let userDictionaryTemplate = """
+    # Kswime ユーザー辞書
+    # 1 行に「読み」と「表記」を、タブで区切って書きます。# で始まる行は注釈です。
+    # 読みはひらがな（カタカナも可）。表記は漢字でも英字でも構いません。
+    # 3 列目に品詞を書けます（省略すると名詞）: 名詞、固有名詞（人名・地名。さんが続く）、サ変名詞（する が続く）
+    # 保存すると、次に入力欄を選んだときから効きます。辞書の語は、同じ読みの普通の語より先に出ます。
+    #
+    # 例:
+    # つまの\t妻野\t固有名詞
+    # あざある\tAZALLY
+    # てすと\t試斗\tサ変名詞
+
+    """.replacingOccurrences(of: "\\t", with: "\t")
+
+    func loadUserDictionary() -> String {
+        (try? String(contentsOf: userDictionaryURL, encoding: .utf8)) ?? ""
+    }
+
+    /// Make sure the file exists (with a short explanation) so the menu can open it.
+    func prepareUserDictionary() {
+        guard !FileManager.default.fileExists(atPath: userDictionaryURL.path) else { return }
+        try? Settings.userDictionaryTemplate.write(to: userDictionaryURL, atomically: true, encoding: .utf8)
+    }
+
+    /// The words the user chose, one history for the whole process (the
+    /// engines share it), saved as plain text.
+    var historyURL: URL { directory.appendingPathComponent("history.tsv") }
+
+    /// The shared history is read from the file once per process; a second
+    /// controller must not load an older copy over what the first has learned.
+    private var historyLoaded = false
+
+    /// Load the history into the shared memory, the first time only.
+    func loadHistoryOnce(into engine: Engine) {
+        guard !historyLoaded else { return }
+        historyLoaded = true
+        engine.importHistory((try? String(contentsOf: historyURL, encoding: .utf8)) ?? "")
+    }
+
+    func saveHistory(_ text: String) { try? text.write(to: historyURL, atomically: true, encoding: .utf8) }
+
     func loadWeights() -> String { (try? String(contentsOf: weightsURL, encoding: .utf8)) ?? "" }
     func saveWeights(_ text: String) { try? text.write(to: weightsURL, atomically: true, encoding: .utf8) }
 
@@ -88,6 +139,20 @@ final class Settings {
         }
     }
 
+    /// The user changed a committed text before typing the next one: the
+    /// record `committed` was followed by `observed` in the document.
+    /// `kswime replay` scores the earlier line against `observed`.
+    func appendEdit(committed: String, observed: String) {
+        guard recordTyping, !secretMode else { return }
+        let clean = { (s: String) in s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\n", with: " ") }
+        let line = "#edit\t\(clean(committed))\t\(clean(observed))\n"
+        if let h = try? FileHandle(forWritingTo: recordURL) {
+            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+        } else {
+            try? line.write(to: recordURL, atomically: true, encoding: .utf8)
+        }
+    }
+
     /// Bumped on every erase.  Each input controller owns its own engine, so
     /// a controller that sees an older value must drop its in-memory learning
     /// before it saves, or it would write the erased data back to disk.
@@ -95,7 +160,7 @@ final class Settings {
 
     /// Forget everything learned (weights, token memory, typing log).
     func eraseLearning() {
-        for u in [correctionsURL, weightsURL, recordURL] { try? FileManager.default.removeItem(at: u) }
+        for u in [correctionsURL, weightsURL, recordURL, historyURL] { try? FileManager.default.removeItem(at: u) }
         learningGeneration += 1
     }
 }

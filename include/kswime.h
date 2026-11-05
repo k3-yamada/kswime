@@ -60,6 +60,17 @@ int32_t     ksw_stable_prefix(KswEngine *e, double confidence);
 /* candidates */
 int32_t     ksw_next_candidate(KswEngine *e, int32_t run, int32_t step);
 int32_t     ksw_select_candidate(KswEngine *e, int32_t run, int32_t index);
+/* Candidates of one bunsetsu: set the focus, compose, then read the piece's
+ * ksw_piece_seg_* (empty unless the run has several bunsetsu). */
+void        ksw_set_segment_focus(KswEngine *e, int32_t run, int32_t seg);
+int32_t     ksw_next_segment_candidate(KswEngine *e, int32_t run, int32_t seg, int32_t step);
+int32_t     ksw_select_segment_candidate(KswEngine *e, int32_t run, int32_t seg, int32_t index);
+int32_t     ksw_piece_seg_candidate_count(KswEngine *e, int32_t i);
+const char *ksw_piece_seg_candidate(KswEngine *e, int32_t i, int32_t c);
+int32_t     ksw_piece_seg_selected(KswEngine *e, int32_t i);
+/* width form of a Japanese run: form 0 = half-width katakana (F8),
+ * 1 = full-width alphanumerics (F9).  0 when the piece is not Japanese. */
+int32_t     ksw_select_form(KswEngine *e, int32_t run, int32_t form);
 
 /* learning.  Forcing a language is the user's correction: the per-token
  * memory and the feature weights both move (perceptron step).  The host
@@ -91,6 +102,15 @@ const char *ksw_export_corrections(KswEngine *e);    /* "token\tbias\n"... */
 void        ksw_import_corrections(KswEngine *e, const char *text);
 const char *ksw_export_weights(KswEngine *e);        /* "NAME\tvalue\n"... */
 void        ksw_import_weights(KswEngine *e, const char *text);
+/* The history of chosen words, one for the whole process (shared by every
+ * engine): "w\t..." / "b\t..." lines the front-end saves and loads.
+ * ksw_reset_learning leaves it alone (every engine calls that when it notices
+ * an erase); ksw_clear_history forgets it, once per erase. */
+const char *ksw_export_history(KswEngine *e);
+void        ksw_import_history(KswEngine *e, const char *text);
+void        ksw_clear_history(KswEngine *e);
+/* The user's own words, "reading\tsurface\n"...; "" takes them away. */
+void        ksw_set_user_dictionary(KswEngine *e, const char *text);
 void        ksw_set_learning_paused(KswEngine *e, int32_t paused); /* secret mode */
 void        ksw_reset_learning(KswEngine *e);        /* defaults; forgets tokens too */
 const char *ksw_explain(KswEngine *e);               /* one line per token, "\n"-joined */

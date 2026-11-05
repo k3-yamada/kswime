@@ -82,6 +82,9 @@ pub struct Candidate {
     /// the bunsetsu of this candidate (the last one ends the run); a plain
     /// kana or loanword candidate is a single bunsetsu
     pub segs: Vec<SegEnd>,
+    /// The full reading of a predicted candidate, which runs on past the kana
+    /// typed so far; `None` for a candidate that reads exactly what was typed.
+    pub reading: Option<String>,
 }
 
 /// Where one bunsetsu of a piece's selected candidate ends: as a keystroke
@@ -110,10 +113,35 @@ pub struct Piece {
     pub confidence: u8,
     /// bunsetsu ends of the selected candidate (Japanese runs only; empty otherwise)
     pub segs: Vec<PieceSeg>,
+    /// Candidates of the one bunsetsu the front-end focused (`set_segment_focus`),
+    /// with the one now shown at `seg_selected`.  Empty unless the run has
+    /// several bunsetsu and one of them has the focus.
+    pub seg_candidates: Vec<String>,
+    pub seg_selected: usize,
+    /// kana range `[start, end)` of the focused bunsetsu within the run's reading
+    pub seg_kana: (usize, usize),
+    /// The reading of the shown text when it is a prediction (it reads more
+    /// than was typed); `None` otherwise.
+    pub predicted_reading: Option<String>,
 }
 
 impl Piece {
     pub fn simple(lang: Lang, start: usize, end: usize, text: String, pending: bool) -> Piece {
-        Piece { lang, start, end, text, kana: String::new(), candidates: Vec::new(), selected: 0, pending, confidence: 0, segs: Vec::new() }
+        Piece {
+            lang,
+            start,
+            end,
+            text,
+            kana: String::new(),
+            candidates: Vec::new(),
+            selected: 0,
+            pending,
+            confidence: 0,
+            segs: Vec::new(),
+            seg_candidates: Vec::new(),
+            seg_selected: 0,
+            seg_kana: (0, 0),
+            predicted_reading: None,
+        }
     }
 }

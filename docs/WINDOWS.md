@@ -75,6 +75,7 @@ windows/                     Windows シェル（別の crate。windows crate �
 - モデルは約 60 MB を実行ファイルに埋め込むので、辞書ファイルの配置は要らない（`ALL APPLICATION PACKAGES` の読み取り権限の問題が起きにくい）。
 - 重み、訂正、記録（`weights.tsv`、`corrections.tsv`、`typing-log.tsv`）は `%APPDATA%\Kswime\` に置く想定。ただし、ストアアプリ（AppContainer）の中では、ここへの書き込みが拒否される可能性がある。**推測**。実機で確かめ、ストアアプリでは保存しない、または ACL を設定する。
 - シークレットモード、学習の消去、`discard_pending_learning` の呼び出しは、macOS 版と同じ契約で実装する（`macos/README.md` の操作表）。
+- 確定履歴はプロセスで 1 つを全エンジンが共有する。起動時に `ksw_import_history` で読み、入力欄を離れたときと確定 50 回ごとに `ksw_export_history` で保存する（シークレット中は保存しない）。「学習をすべて消去」では、各エンジンの `ksw_reset_learning` とは別に、`ksw_clear_history` を 1 回だけ呼ぶ（`ksw_reset_learning` は履歴を消さない）。
 
 ## 7. 段階
 

@@ -6,16 +6,25 @@
 //! 1 = English, 2 = neutral; `run` indexes Japanese runs (negative counts
 //! from the end).  One model is loaded per process and shared.
 
-use crate::application::{InputSession, Strength};
-use crate::domain::{Lang, Piece};
-use crate::infrastructure::{correction_file, load_embedded_model, Model};
+use crate::application::history::new_shared;
+use crate::application::{Form, History, InputSession, SharedHistory, Strength};
+use crate::domain::{Knowledge, Lang, Piece};
+use crate::infrastructure::{correction_file, load_embedded_model, user_dictionary, Model, WithUserWords};
 use std::ffi::{c_char, c_int, CStr, CString};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 static MODEL: OnceLock<Model<'static>> = OnceLock::new();
 
 fn model() -> &'static Model<'static> {
     MODEL.get_or_init(load_embedded_model)
+}
+
+/// The history of chosen words, one for the whole process: what is learned
+/// in one input field applies in the next.
+static HISTORY: OnceLock<SharedHistory> = OnceLock::new();
+
+fn shared_history() -> SharedHistory {
+    HISTORY.get_or_init(new_shared).clone()
 }
 
 pub struct KswEngine {
@@ -53,8 +62,10 @@ unsafe fn cstr<'a>(p: *const c_char) -> &'a str {
 /// Load the embedded model (first call) and create an engine.
 #[unsafe(no_mangle)]
 pub extern "C" fn ksw_new() -> *mut KswEngine {
+    let mut session = InputSession::new(model());
+    session.set_history(shared_history());
     let e = KswEngine {
-        session: InputSession::new(model()),
+        session,
         pieces: Vec::new(),
         p_en: Vec::new(),
         strings: Vec::new(),
@@ -282,6 +293,58 @@ pub unsafe extern "C" fn ksw_select_candidate(e: *mut KswEngine, run: c_int, ind
     unsafe { &mut *e }.session.select_candidate(run as isize, index as usize) as c_int
 }
 
+/// Tell the engine which bunsetsu of the `run`-th piece with candidates has
+/// the focus: after the next `ksw_compose`, `ksw_piece_seg_*` describe that
+/// bunsetsu's own candidates.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_set_segment_focus(e: *mut KswEngine, run: c_int, seg: c_int) {
+    unsafe { &mut *e }.session.set_segment_focus(run.max(0) as usize, seg.max(0) as usize);
+}
+
+/// Step bunsetsu `seg` of run `run` through its candidates (wrapping round),
+/// leaving the rest of the run alone.  Returns 0 when it has none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_next_segment_candidate(e: *mut KswEngine, run: c_int, seg: c_int, step: c_int) -> c_int {
+    unsafe { &mut *e }.session.next_segment_candidate(run.max(0) as usize, seg.max(0) as usize, step as isize) as c_int
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_select_segment_candidate(e: *mut KswEngine, run: c_int, seg: c_int, index: c_int) -> c_int {
+    unsafe { &mut *e }.session.select_segment_candidate(run.max(0) as usize, seg.max(0) as usize, index.max(0) as usize) as c_int
+}
+
+/// Candidates of the focused bunsetsu of piece `i` (0 unless the piece has
+/// several bunsetsu and one has the focus).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_piece_seg_candidate_count(e: *mut KswEngine, i: c_int) -> c_int {
+    unsafe { &*e }.pieces.get(i as usize).map(|p| p.seg_candidates.len() as c_int).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_piece_seg_candidate(e: *mut KswEngine, i: c_int, c: c_int) -> *const c_char {
+    let e = unsafe { &mut *e };
+    let s = e.pieces.get(i as usize).and_then(|p| p.seg_candidates.get(c as usize)).cloned().unwrap_or_default();
+    e.keep(s)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_piece_seg_selected(e: *mut KswEngine, i: c_int) -> c_int {
+    unsafe { &*e }.pieces.get(i as usize).map(|p| p.seg_selected as c_int).unwrap_or(0)
+}
+
+/// Select a width form of the `run`-th piece with candidates: 0 = half-width
+/// katakana (F8), 1 = full-width alphanumerics (F9).  Returns 0 when the
+/// piece is not a Japanese run or `form` is unknown.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_select_form(e: *mut KswEngine, run: c_int, form: c_int) -> c_int {
+    let form = match form {
+        0 => Form::HalfKatakana,
+        1 => Form::FullRoman,
+        _ => return 0,
+    };
+    unsafe { &mut *e }.session.select_form(run as isize, form) as c_int
+}
+
 /// Flip the language of the last token and learn it.  Returns the new
 /// language code or -1 when the buffer is empty.
 #[unsafe(no_mangle)]
@@ -368,6 +431,32 @@ pub unsafe extern "C" fn ksw_reset_learning(e: *mut KswEngine) {
     e.session.clear_corrections();
     // An adjustment begun before the erase must not repopulate the profile.
     e.session.discard_pending_learning();
+    // The history of chosen words is shared by every engine and is not touched
+    // here: each controller calls this when it notices an erase, and the
+    // second one must not wipe what the first one's input has taught since.
+    // `ksw_clear_history` erases it, once.
+}
+
+/// Forget the history of chosen words, which every engine of the process
+/// shares.  Call it once per erase (not once per engine).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_clear_history(e: *mut KswEngine) {
+    unsafe { &*e }.session.history().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+}
+
+/// The history of chosen words as text (`w` / `b` lines; the front-end saves it).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_export_history(e: *mut KswEngine) -> *const c_char {
+    let e = unsafe { &mut *e };
+    let text = e.session.history().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).to_tsv();
+    e.keep(text)
+}
+
+/// Replace the history every engine of the process shares with `text`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_import_history(e: *mut KswEngine, text: *const c_char) {
+    let e = unsafe { &mut *e };
+    *e.session.history().lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = History::from_tsv(unsafe { cstr(text) });
 }
 
 #[unsafe(no_mangle)]
@@ -395,6 +484,37 @@ pub unsafe extern "C" fn ksw_commit(e: *mut KswEngine) -> *const c_char {
     e.strings.clear();
     e.rendered = CString::new(text.replace('\0', "")).unwrap();
     e.rendered.as_ptr()
+}
+
+/// The user dictionary every engine of the process shares: rebuilt (and its
+/// words leaked, see `WithUserWords::new`) only when the text changes.
+static USER_WORDS: Mutex<Option<(String, &'static WithUserWords<'static>)>> = Mutex::new(None);
+
+fn user_knowledge(text: &str) -> &'static dyn Knowledge {
+    let words = user_dictionary::parse(text);
+    if words.is_empty() {
+        return model();
+    }
+    let mut cache = USER_WORDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached, kb)) = cache.as_ref() {
+        if cached == text {
+            return *kb;
+        }
+    }
+    let kb: &'static WithUserWords<'static> = Box::leak(Box::new(WithUserWords::new(model(), &words)));
+    *cache = Some((text.to_string(), kb));
+    kb
+}
+
+/// Give the engine the user's own words (`reading<TAB>surface` lines; an
+/// empty text takes them away).  What was typed so far is kept.
+///
+/// # Safety
+/// `e` must come from `ksw_new`; `text` a NUL-terminated string or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_set_user_dictionary(e: *mut KswEngine, text: *const c_char) {
+    let e = unsafe { &mut *e };
+    e.session.set_knowledge(user_knowledge(unsafe { cstr(text) }));
 }
 
 /// Learned corrections as `token<TAB>bias` lines (the host persists them).

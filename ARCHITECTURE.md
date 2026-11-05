@@ -18,13 +18,14 @@ domain          romaji / composition / ports     規則と値オブジェクト�
 - `romaji.rs` ローマ字→かなの規則。表は外から与えます（`RomajiTable::from_tsv`）。
 - `transliterate.rs` 英語の発音（ARPAbet）→カタカナの規則と、照合用の緩い正規化。
 - `composition.rs` 値オブジェクト。`Lang`、`Segment`、`Analysis`、`Piece`、`Candidate`、`Context`。
-- `ports.rs` ポート（trait）。`JapaneseLexicon`、`PosGrammar`（接続行列、文節境界、付属語判定）、`EnglishLexicon`、`LoanwordBridge`（カタカナ読み↔英語綴り）、それらを束ねる `Knowledge`、学習の永続化 `CorrectionStore`。
+- `ports.rs` ポート（trait）。`JapaneseLexicon`、`PosGrammar`（接続行列、文節境界、付属語判定）、`EnglishLexicon`、`LoanwordBridge`（カタカナ読み↔英語綴り）、それらを束ねる `Knowledge`、学習の永続化 `CorrectionStore`、推測変換の候補 `Completion`（読み付きの語）。
 
 ### application
 
 - `judge.rs` ユースケース「打鍵列を判定する」。対数線形ラティス（弧と遷移が疎な特徴ベクトルを持つ）の Viterbi と前向き後ろ向き。制約付き Viterbi（利用者が強制した言語、期待文字列に一致する経路）で正解経路を復元します。識別子は独立した生成源です。`&dyn Knowledge` だけに依存します。
 - `weights.rs` 特徴の定義（名前、種類、初期値、説明）と重み。構造設定 `Config`、強さのプリセット。
 - `learn.rs` ユースケース「重みを学習する」。予測経路と正解経路の特徴差によるパーセプトロン更新。
+- `history.rs` 変換で選んだ語の履歴（(読み, 表記) ごとの補正値と使用回数、直前の語→次の語の回数）。変換器の弧のコストから補正値を引き、予測の並べ替えに使用回数を使う。平文 TSV への変換だけを持ち、ファイルの読み書きはフロントエンドがする。`SharedHistory` はプロセスで 1 つを全エンジンが共有する（エンジンごとに持つと、後から保存したものが上書きし合う）。学習は重み（`weights.tsv`）、語ごとの日英の訂正（`corrections.tsv`）、変換の履歴（`history.tsv`）の 3 種類で、単位もファイルも別。
 - `convert.rs` ユースケース「かな列を漢字に変換する」。N-best Viterbi。Mozc の文節境界ペナルティ（`boundary.def` の PREFIX/SUFFIX と `segmenter.def` の境界規則）を使います。
 - `session.rs` 対話子 `InputSession`。バッファ、前後の文脈、候補選択、言語の強制と学習、確信度付きの `Piece`、判定理由の説明。フロントエンドが駆動します。
 
@@ -36,7 +37,7 @@ domain          romaji / composition / ports     規則と値オブジェクト�
 
 ### presentation
 
-- `cli.rs` `convert` / `judge` / `stream` / `eval` / 行モード。
+- `cli.rs` `convert` / `judge` / `stream` / `eval` / `replay` / `bench` / `predict-eval` / 行モード。`--history` で確定履歴を読み書きする。
 - `tui.rs` 端末の対話入力。
 - `ffi.rs` C ABI。`include/kswime.h` と対応します。Swift 側は `macos/`。
 

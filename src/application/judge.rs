@@ -18,6 +18,11 @@ use crate::application::weights::{feat, Config, Weights, N_FEATURES};
 use crate::domain::{Analysis, Context, Knowledge, Lang, Segment, COST_SCALE};
 use std::collections::HashMap;
 
+/// Longest run of letters after a `.` that still reads as a domain label or
+/// file extension ("com", "html", "museum").  A longer run is the next
+/// sentence typed without a space after the period.
+const DOMAIN_LABEL_MAX: usize = 6;
+
 /// Sparse feature vector: (feature index, value).
 pub type Features = Vec<(u8, f32)>;
 
@@ -70,6 +75,38 @@ struct StateKey {
     cap: bool,
 }
 
+/// A tiny association list keyed by `StateKey`.  A position holds a few
+/// dozen states at most, and a linear scan over a Vec beats hashing there.
+#[derive(Clone, Default)]
+struct StateMap<T>(Vec<(StateKey, T)>);
+
+impl<T> StateMap<T> {
+    #[inline]
+    fn get(&self, k: &StateKey) -> Option<&T> {
+        self.0.iter().find(|(kk, _)| kk == k).map(|(_, v)| v)
+    }
+    /// The slot for `k`, created with `init` when missing.
+    #[inline]
+    fn slot(&mut self, k: StateKey, init: T) -> &mut T {
+        if let Some(i) = self.0.iter().position(|(kk, _)| *kk == k) {
+            &mut self.0[i].1
+        } else {
+            self.0.push((k, init));
+            &mut self.0.last_mut().unwrap().1
+        }
+    }
+    fn insert(&mut self, k: StateKey, v: T) {
+        if let Some(i) = self.0.iter().position(|(kk, _)| *kk == k) {
+            self.0[i].1 = v;
+        } else {
+            self.0.push((k, v));
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (&StateKey, &T)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
 fn lang_code(l: Option<Lang>) -> u8 {
     match l {
         Some(Lang::Ja) => 0,
@@ -102,6 +139,16 @@ fn mora_violations(w: &[u8]) -> i32 {
     n
 }
 
+/// Adapter so the transition body can `push((feature, value))` into either a
+/// vector or an accumulator.
+struct Emit<'e>(&'e mut dyn FnMut(u8, f32));
+impl Emit<'_> {
+    #[inline]
+    fn push(&mut self, fv: (u8, f32)) {
+        (self.0)(fv.0, fv.1)
+    }
+}
+
 pub struct Lattice<'a> {
     kb: &'a dyn Knowledge,
     w: &'a Weights,
@@ -109,6 +156,8 @@ pub struct Lattice<'a> {
     input: Vec<char>,
     classes: Vec<CharClass>,
     arcs: Vec<Arc>,
+    /// `w · features` per arc, computed once per lattice
+    arc_costs: Vec<f32>,
     by_start: Vec<Vec<usize>>,
     user_bias: &'a HashMap<String, i32>,
     ctx: Context,
@@ -137,6 +186,7 @@ impl<'a> Lattice<'a> {
             input: input.to_vec(),
             classes,
             arcs: Vec::new(),
+            arc_costs: Vec::new(),
             by_start: vec![Vec::new(); n + 1],
             user_bias,
             ctx,
@@ -189,6 +239,7 @@ impl<'a> Lattice<'a> {
     fn push(&mut self, arc: Arc) {
         let idx = self.arcs.len();
         self.by_start[arc.start].push(idx);
+        self.arc_costs.push(self.w.dot(&arc.features));
         self.arcs.push(arc);
     }
 
@@ -212,7 +263,12 @@ impl<'a> Lattice<'a> {
             }
             let tok = &self.input[i..j];
             let has_punct = tok.iter().any(|c| matches!(c, '@' | '_' | '/' | ':' | '\\' | '+'));
-            let domain = tok.windows(3).any(|w| w[1] == '.' && w[0].is_ascii_alphabetic() && w[2].is_ascii_alphabetic());
+            let domain = tok.windows(3).enumerate().any(|(k, w)| {
+                w[1] == '.'
+                    && w[0].is_ascii_alphabetic()
+                    && w[2].is_ascii_alphabetic()
+                    && tok[k + 2..].iter().take_while(|c| c.is_ascii_alphabetic()).count() <= DOMAIN_LABEL_MAX
+            });
             // letters–digits–letters (i18n, k8s, h2o); "10ji" (10時) is not
             let letters = tok.iter().filter(|c| c.is_ascii_alphabetic()).count();
             let digits = tok.iter().filter(|c| c.is_ascii_digit()).count();
@@ -293,7 +349,11 @@ impl<'a> Lattice<'a> {
     }
 
     fn add_ja_arcs(&mut self, i: usize, run: &[u8]) {
-        let points = self.kb.romaji().parse_points(run, run.len());
+        // a kana is at most 4 keystrokes (xtsu), so no arc of ja_max_kana
+        // kana reaches past this many keystrokes: parsing the whole run at
+        // every position made the build quadratic in the run length
+        let bound = run.len().min(self.cfg.ja_max_kana * 4 + 3);
+        let points = self.kb.romaji().parse_points(run, bound);
         for pt in points {
             if pt.kana.is_empty() || pt.kana.len() > self.cfg.ja_max_kana {
                 continue;
@@ -471,9 +531,27 @@ impl<'a> Lattice<'a> {
         }
     }
 
-    /// Transition features from a state into `arc`.
+    /// Transition features from a state into `arc` (collected; used on the
+    /// chosen path only).  The hot loops use `transition_cost`, which walks
+    /// the same features without allocating.
     fn transition(&self, prev: StateKey, arc: &Arc) -> Features {
         let mut f: Features = Vec::new();
+        self.transition_with(prev, arc, &mut |i, v| f.push((i, v)));
+        f
+    }
+
+    /// Weighted cost of the transition features, without building the vector.
+    #[inline]
+    fn transition_cost(&self, prev: StateKey, arc: &Arc) -> f32 {
+        let mut c = 0.0f32;
+        self.transition_with(prev, arc, &mut |i, v| c += self.w.w[i as usize] * v);
+        c
+    }
+
+    /// The one definition of the transition features; `emit(feature, value)`.
+    #[inline]
+    fn transition_with(&self, prev: StateKey, arc: &Arc, emit: &mut dyn FnMut(u8, f32)) {
+        let mut f = Emit(emit);
         match arc.lang {
             Lang::Neutral if arc.pending => {
                 f.push((if prev.lang == 1 { feat::PENDING_AFTER_EN } else { feat::PENDING_AFTER_JA } as u8, 1.0));
@@ -522,7 +600,6 @@ impl<'a> Lattice<'a> {
                 _ => f.push((feat::CONNECTION as u8, self.kb.connection(prev.rid, arc.lid) as f32)),
             },
         }
-        f
     }
 
     /// Features of ending the buffer in `state` (text after the caret).
@@ -571,6 +648,11 @@ impl<'a> Lattice<'a> {
         self.w.dot(&arc.features)
     }
 
+    #[inline]
+    fn arc_cost_at(&self, ai: usize) -> f32 {
+        self.arc_costs[ai]
+    }
+
     // ------------------------------------------------------------------
     // Decoding
     // ------------------------------------------------------------------
@@ -580,7 +662,7 @@ impl<'a> Lattice<'a> {
     /// features) or None when no path satisfies the constraint.
     fn viterbi(&self, allow: &dyn Fn(&Arc) -> bool) -> Option<(Vec<Segment>, f32, StateKey, [f32; N_FEATURES])> {
         let n = self.input.len();
-        let mut best: Vec<HashMap<StateKey, (f32, Option<(StateKey, usize)>)>> = vec![HashMap::new(); n + 1];
+        let mut best: Vec<StateMap<(f32, Option<(StateKey, usize)>)>> = vec![StateMap::default(); n + 1];
         best[0].insert(self.start_state(), (0.0, None));
         for pos in 0..n {
             let states: Vec<(StateKey, f32)> = best[pos].iter().map(|(k, v)| (*k, v.0)).collect();
@@ -592,11 +674,11 @@ impl<'a> Lattice<'a> {
                 if !allow(arc) {
                     continue;
                 }
-                let ac = self.arc_cost(arc);
+                let ac = self.arc_cost_at(ai);
                 for &(s, c) in &states {
-                    let nc = c + ac + self.w.dot(&self.transition(s, arc));
+                    let nc = c + ac + self.transition_cost(s, arc);
                     let ns = self.next_state(s, arc);
-                    let e = best[arc.end].entry(ns).or_insert((f32::INFINITY, None));
+                    let e = best[arc.end].slot(ns, (f32::INFINITY, None));
                     if nc < e.0 {
                         *e = (nc, Some((s, ai)));
                     }
@@ -611,7 +693,7 @@ impl<'a> Lattice<'a> {
         let mut path: Vec<(usize, StateKey)> = Vec::new();
         while let Some((ps, ai)) = cur.1 {
             path.push((ai, ps));
-            cur = best[self.arcs[ai].start][&ps];
+            cur = *best[self.arcs[ai].start].get(&ps).expect("backpointer state");
         }
         path.reverse();
         let mut sum = [0.0f32; N_FEATURES];
@@ -660,24 +742,24 @@ impl<'a> Lattice<'a> {
 
         // ---- forward–backward (log-sum-exp) --------------------------------
         let scale = 1.0 / (COST_SCALE * self.cfg.temperature);
-        let mut alpha: Vec<HashMap<StateKey, f64>> = vec![HashMap::new(); n + 1];
+        let mut alpha: Vec<StateMap<f64>> = vec![StateMap::default(); n + 1];
         alpha[0].insert(self.start_state(), 0.0);
         for pos in 0..n {
             let states: Vec<(StateKey, f64)> = alpha[pos].iter().map(|(k, v)| (*k, *v)).collect();
             for &ai in &self.by_start[pos] {
                 let arc = &self.arcs[ai];
-                let ac = self.arc_cost(arc) as f64;
+                let ac = self.arc_cost_at(ai) as f64;
                 for &(s, la) in &states {
-                    let w = -(ac + self.w.dot(&self.transition(s, arc)) as f64) * scale;
+                    let w = -(ac + self.transition_cost(s, arc) as f64) * scale;
                     let ns = self.next_state(s, arc);
-                    let e = alpha[arc.end].entry(ns).or_insert(f64::NEG_INFINITY);
+                    let e = alpha[arc.end].slot(ns, f64::NEG_INFINITY);
                     *e = logaddexp(*e, la + w);
                 }
             }
         }
-        let mut beta: Vec<HashMap<StateKey, f64>> = vec![HashMap::new(); n + 1];
+        let mut beta: Vec<StateMap<f64>> = vec![StateMap::default(); n + 1];
         let mut log_z = f64::NEG_INFINITY;
-        for (s, la) in &alpha[n] {
+        for (s, la) in alpha[n].iter() {
             let endw = -(self.w.dot(&self.end_features(*s)) as f64) * scale;
             beta[n].insert(*s, endw);
             log_z = logaddexp(log_z, la + endw);
@@ -687,12 +769,12 @@ impl<'a> Lattice<'a> {
             let states: Vec<(StateKey, f64)> = alpha[pos].iter().map(|(k, v)| (*k, *v)).collect();
             for &ai in &self.by_start[pos] {
                 let arc = &self.arcs[ai];
-                let ac = self.arc_cost(arc) as f64;
+                let ac = self.arc_cost_at(ai) as f64;
                 for &(s, la) in &states {
-                    let w = -(ac + self.w.dot(&self.transition(s, arc)) as f64) * scale;
+                    let w = -(ac + self.transition_cost(s, arc) as f64) * scale;
                     let ns = self.next_state(s, arc);
                     let Some(&lb) = beta[arc.end].get(&ns) else { continue };
-                    let e = beta[pos].entry(s).or_insert(f64::NEG_INFINITY);
+                    let e = beta[pos].slot(s, f64::NEG_INFINITY);
                     *e = logaddexp(*e, w + lb);
                     if (arc.lang == Lang::En || arc.pending) && log_z.is_finite() {
                         arc_post[ai] += (la + w + lb - log_z).exp();

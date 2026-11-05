@@ -1,5 +1,7 @@
 use kswime::application::convert::{convert as convert_plain, convert_with_cuts};
 use kswime::domain::PosGrammar;
+use kswime::domain::JapaneseLexicon;
+use kswime::infrastructure::user_dictionary::{self, UserPos, WithUserWords};
 use kswime::{InputSession as Engine, Lang, Learner, Model, Weights};
 use std::sync::OnceLock;
 
@@ -53,6 +55,45 @@ fn context_decides_ambiguous_words() {
 }
 
 #[test]
+fn saved_weights_hold_only_what_differs_from_the_defaults() {
+    // a file listing every weight pins the defaults of the build that wrote
+    // it, so a later change of a default never reached an installed IME
+    let mut w = Weights::default();
+    assert_eq!(w.to_tsv(), "", "untouched weights save nothing");
+    w.set("EN_BIAS", -600.0);
+    assert_eq!(w.to_tsv(), "EN_BIAS\t-600\n");
+    let mut back = Weights::default();
+    back.load_tsv(&w.to_tsv());
+    assert_eq!(back, w, "a learned value survives the round trip");
+}
+
+#[test]
+fn short_english_word_glued_after_japanese_stays_japanese() {
+    // "an" is an English word, but glued to a Japanese noun it is almost
+    // always あん (案); reading it as English left 案 out of the candidates
+    assert_eq!(convert("me-rubunmenan"), "メール文面あん");
+    assert_eq!(convert("shiryouan"), "資料あん");
+    // real English next to Japanese is untouched
+    assert_eq!(convert("kaigi on"), "会議 on");
+    assert_eq!(convert("kaigiMTG"), "会議MTG");
+    assert_eq!(convert("pushsita"), "pushした");
+}
+
+#[test]
+fn sentences_typed_without_a_space_after_the_period_are_not_one_domain() {
+    // "a.b" with letters on both sides is a domain, but a long word after the
+    // dot is the next sentence, not a top-level domain or an extension
+    assert_eq!(
+        convert("syoutisimasita.sessyonnsyuuryousimasu."),
+        "承知しました。セッション終了します。"
+    );
+    // real domains and file names stay verbatim
+    assert_eq!(convert("www.example.com"), "www.example.com");
+    assert_eq!(convert("docs.rs"), "docs.rs");
+    assert_eq!(convert("config.toml"), "config.toml");
+}
+
+#[test]
 fn identifiers_are_their_own_source() {
     // structural, not a learned weight: tokens with identifier punctuation
     assert_eq!(convert("taro@example.com"), "taro@example.com");
@@ -102,6 +143,36 @@ fn loanword_bridge_both_directions() {
 }
 
 #[test]
+fn width_forms_of_katakana_and_ascii() {
+    use kswime::domain::transliterate::{to_fullwidth_ascii, to_halfwidth_katakana};
+    assert_eq!(to_halfwidth_katakana("メール"), "ﾒｰﾙ");
+    // voiced and semi-voiced marks become their own half-width characters
+    assert_eq!(to_halfwidth_katakana("ガッコウ"), "ｶﾞｯｺｳ");
+    assert_eq!(to_halfwidth_katakana("パン"), "ﾊﾟﾝ");
+    assert_eq!(to_halfwidth_katakana("ヴィ"), "ｳﾞｨ");
+    // anything that is not katakana stays as it is
+    assert_eq!(to_halfwidth_katakana("漢字ab"), "漢字ab");
+    assert_eq!(to_fullwidth_ascii("me-ru 1"), "ｍｅ－ｒｕ　１");
+}
+
+#[test]
+fn f8_f9_forms_are_candidates_and_can_be_selected() {
+    use kswime::Form;
+    let mut e = Engine::new(model());
+    e.push_str("me-ru");
+    let ja = e.compose(true).into_iter().find(|p| p.lang == Lang::Ja).unwrap();
+    assert!(ja.candidates.contains(&"ﾒｰﾙ".to_string()));
+    assert!(ja.candidates.contains(&"ｍｅ－ｒｕ".to_string()));
+    // a form the run cannot take is refused, and selecting one sticks
+    assert!(e.select_form(-1, Form::HalfKatakana));
+    assert_eq!(e.compose(true).iter().find(|p| p.lang == Lang::Ja).unwrap().text, "ﾒｰﾙ");
+    assert!(e.select_form(-1, Form::FullRoman));
+    assert_eq!(e.compose(true).iter().find(|p| p.lang == Lang::Ja).unwrap().text, "ｍｅ－ｒｕ");
+    // the extra forms are the last candidates: the converter's own come first
+    assert_eq!(e.compose(true).iter().find(|p| p.lang == Lang::Ja).unwrap().candidates[0], "メール");
+}
+
+#[test]
 fn candidates_and_cycling() {
     let mut e = Engine::new(model());
     e.push_str("kanji");
@@ -114,6 +185,572 @@ fn candidates_and_cycling() {
     let first = ja.text.clone();
     assert!(e.next_candidate(-1, 1));
     assert_ne!(e.compose(true).iter().find(|p| p.lang == Lang::Ja).unwrap().text, first);
+}
+
+#[test]
+fn long_run_offers_each_bunsetsus_alternatives() {
+    // 8 whole-sentence N-best slots fill up with the variants of 機関／商法
+    // and never reach 前文; every bunsetsu's own alternative must be reachable
+    let mut e = Engine::new(model());
+    e.push_str("kikannnokouseikakuninnisyouhouwozenbunnnisitekaisyaku");
+    let p = e.compose(true);
+    let ja = p.iter().find(|p| p.lang == Lang::Ja).unwrap();
+    assert_eq!(ja.text, "機関の構成確認に商法を全文にして解釈");
+    assert!(ja.candidates.contains(&"機関の構成確認に商法を前文にして解釈".to_string()), "{:?}", ja.candidates);
+    // the converter's own order and the plain-kana forms keep their places
+    assert_eq!(ja.candidates[0], ja.text);
+    let kana_at = ja.candidates.iter().position(|c| c == &ja.kana).unwrap();
+    assert!(kana_at <= 9, "plain kana moved to {kana_at}");
+}
+
+// ---- candidates of the focused bunsetsu ---------------------------------------
+
+const LONG_RUN: &str = "kikannnokouseikakuninnisyouhouwozenbunnnisitekaisyaku";
+
+fn first_ja(e: &Engine) -> kswime::Piece {
+    e.compose(true).into_iter().find(|p| p.lang == Lang::Ja).unwrap()
+}
+
+/// The bunsetsu of the first Japanese run whose current surface is `word`.
+fn segment_showing(e: &mut Engine, word: &str) -> usize {
+    let n = first_ja(e).segs.len();
+    (0..n)
+        .find(|&k| {
+            e.set_segment_focus(0, k);
+            let p = first_ja(e);
+            p.seg_candidates.get(p.seg_selected).is_some_and(|s| s == word)
+        })
+        .unwrap_or_else(|| {
+            let shown: Vec<String> = (0..n)
+                .map(|k| {
+                    e.set_segment_focus(0, k);
+                    let p = first_ja(e);
+                    p.seg_candidates.get(p.seg_selected).cloned().unwrap_or_default()
+                })
+                .collect();
+            panic!("no bunsetsu shows {word}: {shown:?}")
+        })
+}
+
+#[test]
+fn focused_bunsetsu_offers_its_own_alternatives() {
+    let mut e = Engine::new(model());
+    e.push_str(LONG_RUN);
+    let k = segment_showing(&mut e, "全文にして");
+    let p = first_ja(&e);
+    assert!(p.seg_candidates.contains(&"前文にして".to_string()), "{:?}", p.seg_candidates);
+    // only that bunsetsu's words, not whole-sentence variants
+    assert!(p.seg_candidates.iter().all(|c| c.chars().count() <= 8), "{:?}", p.seg_candidates);
+    let at = p.seg_candidates.iter().position(|c| c == "前文にして").unwrap();
+    assert!(e.select_segment_candidate(0, k, at));
+    let after = first_ja(&e);
+    assert_eq!(after.text, "機関の構成確認に商法を前文にして解釈");
+    assert_eq!(after.segs.len(), p.segs.len());
+    assert_eq!(after.seg_candidates[after.seg_selected], "前文にして");
+}
+
+#[test]
+fn cycling_the_focused_bunsetsu_leaves_the_rest_alone() {
+    let mut e = Engine::new(model());
+    e.push_str(LONG_RUN);
+    let k = segment_showing(&mut e, "全文にして");
+    let before = first_ja(&e).text;
+    assert!(e.next_segment_candidate(0, k, 1));
+    let after = first_ja(&e).text;
+    assert_ne!(after, before);
+    assert!(after.starts_with("機関の構成確認に商法を") && after.ends_with("解釈"), "{after}");
+    // back round to where it began
+    let n = first_ja(&e).seg_candidates.len() as isize;
+    assert!(e.next_segment_candidate(0, k, n - 1));
+    assert_eq!(first_ja(&e).text, before);
+}
+
+#[test]
+fn choosing_a_whole_candidate_drops_the_bunsetsu_picks() {
+    let mut e = Engine::new(model());
+    e.push_str(LONG_RUN);
+    let k = segment_showing(&mut e, "全文にして");
+    assert!(e.next_segment_candidate(0, k, 1));
+    assert!(e.next_candidate(0, 1));
+    let p = first_ja(&e);
+    assert_eq!(p.text, p.candidates[1]);
+}
+
+#[test]
+fn the_focused_bunsetsu_does_not_outlive_the_composition() {
+    let mut e = Engine::new(model());
+    e.push_str(LONG_RUN);
+    let k = segment_showing(&mut e, "全文にして");
+    assert!(!first_ja(&e).seg_candidates.is_empty());
+    e.commit();
+    // the next composition starts with no bunsetsu in focus, so nothing is worked out for one
+    e.push_str(LONG_RUN);
+    assert!(first_ja(&e).seg_candidates.is_empty(), "stale focus on bunsetsu {k}");
+}
+
+#[test]
+fn a_run_of_one_bunsetsu_keeps_to_whole_candidates() {
+    let mut e = Engine::new(model());
+    e.push_str("kanji");
+    e.set_segment_focus(0, 0);
+    assert!(first_ja(&e).seg_candidates.is_empty());
+}
+
+#[test]
+fn katakana_spelling_of_a_polite_ending_is_not_offered_beside_its_hiragana() {
+    // Mozc lists シマス as a word; 検討をシマス only crowds out real alternatives
+    let mut e = Engine::new(model());
+    e.push_str("kenntouwosimasu");
+    let ja = first_ja(&e);
+    assert_eq!(ja.text, "検討をします");
+    // (the whole-run katakana form ケントウヲシマス is a different candidate)
+    assert!(ja.candidates.iter().all(|c| !c.contains("をシマス")), "{:?}", ja.candidates);
+    assert!(ja.candidates.contains(&"健闘をします".to_string()), "{:?}", ja.candidates);
+}
+
+#[test]
+fn katakana_words_that_end_like_a_verb_stay_when_no_hiragana_twin_is_there() {
+    // アノニマス is a real word: its hiragana form is not a candidate
+    let mut e = Engine::new(model());
+    e.push_str("anonimasu");
+    let ja = first_ja(&e);
+    assert!(ja.candidates.iter().any(|c| c.contains("アノニマス")), "{:?}", ja.candidates);
+}
+
+// ---- aligning a committed text with the dictionary --------------------------------
+
+fn aligned(kana: &str, surface: &str) -> Option<Vec<(String, usize)>> {
+    let k: Vec<char> = kana.chars().collect();
+    kswime::application::convert::align_words(model(), &k, surface)
+        .map(|ws: Vec<kswime::application::convert::AlignedWord>| ws.into_iter().map(|w| (w.surface, w.kana_len)).collect())
+}
+
+#[test]
+fn committed_text_splits_into_dictionary_words() {
+    let got = aligned("かいぎをする", "会議をする").unwrap();
+    assert_eq!(got, vec![("会議".to_string(), 3), ("を".to_string(), 1), ("する".to_string(), 2)]);
+    // the part of speech comes along, so function words can be told apart
+    let k: Vec<char> = "かいぎを".chars().collect();
+    let words = kswime::application::convert::align_words(model(), &k, "会議を").unwrap();
+    assert!(!model().is_function(words[0].lid));
+    assert!(model().is_function(words[1].lid));
+    // a long word is one word, not its pieces
+    assert_eq!(aligned("かいぎしつ", "会議室").unwrap(), vec![("会議室".to_string(), 5)]);
+}
+
+#[test]
+fn a_text_the_dictionary_cannot_spell_is_not_aligned() {
+    assert_eq!(aligned("かいぎ", "kaigi"), None);
+    assert_eq!(aligned("かいぎ", "会議と"), None);
+    assert_eq!(aligned("かいぎをする", "会議をした"), None);
+    assert_eq!(aligned("", ""), Some(vec![]));
+}
+
+// ---- learning what was chosen ------------------------------------------------------
+
+/// Type `typed`, pick the candidate whose text is `wanted`, commit.
+fn choose_and_commit(e: &mut Engine, typed: &str, wanted: &str) {
+    e.clear();
+    e.push_str(typed);
+    let ja = first_ja(e);
+    let at = ja.candidates.iter().position(|c| c == wanted).unwrap_or_else(|| panic!("{wanted} not offered: {:?}", ja.candidates));
+    assert!(e.select_candidate(0, at));
+    e.commit();
+}
+
+#[test]
+fn a_chosen_candidate_comes_first_next_time() {
+    let mut e = Engine::new(model());
+    assert_eq!(convert_with(&mut e, "kaigi"), "会議");
+    choose_and_commit(&mut e, "kaigi", "懐疑");
+    assert_eq!(convert_with(&mut e, "kaigi"), "懐疑");
+}
+
+#[test]
+fn a_learned_word_applies_inside_another_sentence() {
+    let mut e = Engine::new(model());
+    choose_and_commit(&mut e, "kaigi", "懐疑");
+    assert_eq!(convert_with(&mut e, "kaiginitsuite"), "懐疑について");
+}
+
+fn candidates_now(e: &mut Engine, typed: &str) -> Vec<String> {
+    e.clear();
+    e.push_str(typed);
+    first_ja(e).candidates
+}
+
+#[test]
+fn prediction_puts_the_users_words_first() {
+    let mut e = Engine::new(model());
+    e.set("predict", 5.0);
+    let before = candidates_now(&mut e, "kaigi");
+    assert!(before.iter().position(|c| c == "会議録").unwrap() > 1, "{before:?}");
+    choose_and_commit(&mut e, "kaigi", "会議録");
+    let after = candidates_now(&mut e, "kaigi");
+    assert_eq!(after[1], "会議録", "{after:?}");
+}
+
+#[test]
+fn prediction_follows_the_word_before() {
+    let mut e = Engine::new(model());
+    e.set("predict", 5.0);
+    // 会議録 twice after 定例, 会議室 twice on its own: equally often, so only the word before tells them apart
+    for _ in 0..2 {
+        e.reset_context();
+        e.clear();
+        e.push_str("teirei");
+        e.commit();
+        choose_and_commit(&mut e, "kaigi", "会議録");
+        e.reset_context();
+        choose_and_commit(&mut e, "kaigi", "会議室");
+    }
+    e.reset_context();
+    let alone = candidates_now(&mut e, "kaigi");
+    assert_eq!(alone[1], "会議室", "{alone:?}");
+    e.reset_context();
+    e.clear();
+    e.push_str("teirei");
+    e.commit();
+    let after = candidates_now(&mut e, "kaigi");
+    assert_eq!(after[1], "会議録", "{after:?}");
+}
+
+#[test]
+fn commit_as_selects_the_candidates_of_the_expected_text() {
+    let mut e = Engine::new(model());
+    e.push_str("kinou");
+    // "きのう" converts to 機能 by default; the text the user wanted is 昨日
+    assert!(first_ja(&e).candidates.contains(&"昨日".to_string()));
+    assert!(e.commit_as("昨日"));
+    let h = e.history();
+    let h = h.lock().unwrap();
+    assert!(h.bias(&"きのう".chars().collect::<Vec<_>>(), "昨日") > 0);
+    drop(h);
+    assert_eq!(convert_with(&mut e, "kinou"), "昨日");
+    // text no candidate spells is committed as it is, and said so
+    e.clear();
+    e.push_str("kinou");
+    assert!(!e.commit_as("存在しない文"));
+}
+
+#[test]
+fn a_bunsetsu_pick_is_remembered() {
+    let mut e = Engine::new(model());
+    e.push_str(LONG_RUN);
+    let k = segment_showing(&mut e, "全文にして");
+    let at = first_ja(&e).seg_candidates.iter().position(|c| c == "前文にして").unwrap();
+    assert!(e.select_segment_candidate(0, k, at));
+    assert_eq!(first_ja(&e).text, "機関の構成確認に商法を前文にして解釈");
+    e.commit();
+    assert_eq!(convert_with(&mut e, LONG_RUN), "機関の構成確認に商法を前文にして解釈");
+}
+
+#[test]
+fn choosing_the_default_again_takes_the_bias_back() {
+    let mut e = Engine::new(model());
+    choose_and_commit(&mut e, "kaigi", "懐疑");
+    choose_and_commit(&mut e, "kaigi", "会議");
+    assert_eq!(convert_with(&mut e, "kaigi"), "会議");
+}
+
+#[test]
+fn secret_mode_learns_no_choice() {
+    let mut e = Engine::new(model());
+    e.learning_paused = true;
+    choose_and_commit(&mut e, "kaigi", "懐疑");
+    e.learning_paused = false;
+    assert_eq!(convert_with(&mut e, "kaigi"), "会議");
+}
+
+#[test]
+fn an_empty_history_changes_no_candidate() {
+    // the converter with no history is the converter of before
+    for typed in ["kaigi", "kyouhakaigiwosuru", "mitsumoriwoexceldetsukutta", "kikannnokouseikakuninnisyouhouwozenbunnnisitekaisyaku"] {
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        let from_session: Vec<String> = first_ja(&e).candidates;
+        let kana: Vec<char> = first_ja(&e).kana.chars().collect();
+        let plain: Vec<String> = convert_plain(model(), &kana, model().pos().bos, true, 8, true).into_iter().map(|c| c.surface).collect();
+        let (a, b): (Vec<&String>, Vec<&String>) = (from_session.iter().take(4).collect(), plain.iter().take(4).collect());
+        assert_eq!(a, b, "{typed}");
+    }
+}
+
+fn convert_with(e: &mut Engine, typed: &str) -> String {
+    e.clear();
+    e.push_str(typed);
+    let p = e.compose(true);
+    e.render(&p)
+}
+
+// ---- prediction ----------------------------------------------------------------
+
+#[test]
+fn predict_scores_count_hits_by_rank() {
+    use kswime::presentation::cli::{parse_opts, predict_scores};
+    let scores = predict_scores(model(), &parse_opts(&[]), "kaigi\t会議室\t\nkaigi\t存在しない語\t\n# 注釈\n");
+    assert_eq!(scores.cases(), 2);
+    assert_eq!(scores.hits_at(10), 1);
+    assert_eq!(scores.missed(), 1);
+    assert!(scores.reciprocal_rank_mean() > 0.0 && scores.reciprocal_rank_mean() <= 0.5);
+    // a target that is already the best candidate is rank 1
+    let top = predict_scores(model(), &parse_opts(&[]), "kaigi\t会議\t\n");
+    assert_eq!(top.hits_at(1), 1);
+}
+
+fn candidates_of(kb: &dyn kswime::Knowledge, predict: f64, typed: &str) -> Vec<String> {
+    let mut e = Engine::new(kb);
+    assert!(e.set("predict", predict));
+    e.push_str(typed);
+    first_ja(&e).candidates
+}
+
+#[test]
+fn prediction_offers_longer_words_right_after_the_best_candidate() {
+    let on = candidates_of(model(), 5.0, "kaigi");
+    assert_eq!(on[0], "会議");
+    let at = on.iter().position(|c| c == "会議室").unwrap_or_else(|| panic!("{on:?}"));
+    assert!((1..=5).contains(&at), "{on:?}");
+    // a prediction is a real candidate: choosing it makes it the text
+    let mut e = Engine::new(model());
+    e.set("predict", 5.0);
+    e.push_str("kaigi");
+    assert!(e.select_candidate(0, at));
+    assert_eq!(first_ja(&e).text, "会議室");
+}
+
+#[test]
+fn prediction_drops_words_that_would_need_a_different_sound() {
+    // かいぎ + ょう is かいぎょう: ぎ is already one sound, ぎょ is another
+    let on = candidates_of(model(), 5.0, "kaigi");
+    assert_eq!(on[1], "会議室", "{on:?}");
+    assert!(!on.contains(&"開業".to_string()) && !on.contains(&"改行".to_string()), "{on:?}");
+}
+
+#[test]
+fn prediction_completes_the_last_bunsetsu_of_a_sentence() {
+    let on = candidates_of(model(), 5.0, "kyouhakaigi");
+    assert_eq!(on[0], "今日は会議");
+    let at = on.iter().position(|c| c == "今日は会議室").unwrap_or_else(|| panic!("{on:?}"));
+    assert!((1..=5).contains(&at), "{on:?}");
+    // choosing it keeps the first half of the sentence as it was
+    let mut e = Engine::new(model());
+    e.set("predict", 5.0);
+    e.push_str("kyouhakaigi");
+    assert!(e.select_candidate(0, at));
+    assert_eq!(first_ja(&e).text, "今日は会議室");
+    // and a run that ends in a particle has no last word to complete
+    let with_particle = candidates_of(model(), 5.0, "kyouhakaigiwo");
+    let without = candidates_of(model(), 0.0, "kyouhakaigiwo");
+    assert_eq!(with_particle, without);
+}
+
+#[test]
+fn choosing_a_prediction_keeps_its_full_reading() {
+    for (typed, wanted, reading) in [("kaigi", "会議室", "かいぎしつ"), ("kyouhakaigi", "今日は会議室", "きょうはかいぎしつ")] {
+        let mut e = Engine::new(model());
+        e.set("predict", 5.0);
+        e.push_str(typed);
+        let at = first_ja(&e).candidates.iter().position(|c| c == wanted).unwrap();
+        assert!(e.select_candidate(0, at));
+        let p = first_ja(&e);
+        assert_eq!(p.predicted_reading.as_deref(), Some(reading), "{typed}");
+    }
+    // an ordinary candidate has nothing to add to the kana that was typed
+    let mut e = Engine::new(model());
+    e.set("predict", 5.0);
+    e.push_str("kaigi");
+    assert_eq!(first_ja(&e).predicted_reading, None);
+}
+
+#[test]
+fn prediction_ranks_a_wider_pool_by_what_the_word_costs_after_the_one_before() {
+    // by word cost alone 会議資料・会議録 fall outside the five shown
+    let on = candidates_of(model(), 5.0, "kaigi");
+    for word in ["会議室", "会議中", "会議資料", "会議録"] {
+        assert!(on[1..=5].contains(&word.to_string()), "{word} not predicted: {on:?}");
+    }
+}
+
+#[test]
+fn an_empty_context_from_the_host_forgets_the_word_before() {
+    let mut e = Engine::new(model());
+    e.set("predict", 5.0);
+    // as in prediction_follows_the_word_before: only the word before tells 会議録 from 会議室
+    for _ in 0..2 {
+        e.reset_context();
+        e.clear();
+        e.push_str("teirei");
+        e.commit();
+        choose_and_commit(&mut e, "kaigi", "会議録");
+        e.reset_context();
+        choose_and_commit(&mut e, "kaigi", "会議室");
+    }
+    e.reset_context();
+    e.clear();
+    e.push_str("teirei");
+    e.commit();
+    // the caret now sits at the start of a new field: the host sends no text before it
+    e.set_context_from_text("");
+    let at_field_start = candidates_now(&mut e, "kaigi");
+    assert_eq!(at_field_start[1], "会議室", "{at_field_start:?}");
+}
+
+#[test]
+fn completions_carry_their_reading_and_skip_a_small_kana_continuation() {
+    let prefix: Vec<char> = "かいぎ".chars().collect();
+    let found = model().completions(&prefix, 50);
+    assert!(found.iter().any(|c| c.reading == "かいぎしつ" && c.entry.surface == "会議室"));
+    assert!(found.iter().all(|c| c.reading.starts_with("かいぎ") && c.reading.chars().count() > 3));
+    assert!(found.iter().all(|c| !c.reading.starts_with("かいぎょ")), "{:?}", found.iter().map(|c| &c.reading).collect::<Vec<_>>());
+}
+
+#[test]
+fn prediction_is_off_by_default_and_keeps_the_rest_of_the_list() {
+    let off = candidates_of(model(), 0.0, "kaigi");
+    assert!(!off.contains(&"会議室".to_string()), "{off:?}");
+    let on = candidates_of(model(), 5.0, "kaigi");
+    for c in &off {
+        assert!(on.contains(c), "{c} lost: {on:?}");
+    }
+}
+
+#[test]
+fn prediction_waits_for_two_kana() {
+    assert_eq!(candidates_of(model(), 5.0, "ka"), candidates_of(model(), 0.0, "ka"));
+}
+
+#[test]
+fn prediction_includes_the_users_own_words() {
+    let kb = WithUserWords::new(model(), &user_dictionary::parse("つまののぶお\t妻野信夫\t固有名詞\n"));
+    let on = candidates_of(&kb, 5.0, "tsumano");
+    assert!(on.contains(&"妻野信夫".to_string()), "{on:?}");
+}
+
+// ---- user dictionary --------------------------------------------------------
+
+fn convert_with_words(tsv: &str, text: &str) -> (String, Vec<String>) {
+    let kb = WithUserWords::new(model(), &user_dictionary::parse(tsv));
+    let mut e = Engine::new(&kb);
+    e.push_str(text);
+    let p = e.compose(true);
+    let ja = p.iter().find(|p| p.lang == Lang::Ja);
+    (e.render(&p), ja.map(|j| j.candidates.clone()).unwrap_or_default())
+}
+
+#[test]
+fn user_word_unknown_to_the_dictionary_is_converted() {
+    // 固有名詞は辞書に無いので、登録が無ければ漢字にならない
+    let (plain, _) = convert_with_words("", "tsumanosanwoyobu");
+    assert!(!plain.contains("妻野"), "{plain}");
+    let (with, _) = convert_with_words("つまの\t妻野\n", "tsumanosanwoyobu");
+    assert!(with.starts_with("妻野"), "{with}");
+}
+
+#[test]
+fn user_word_goes_first_among_the_same_reading_and_keeps_the_rest() {
+    let (plain, _) = convert_with_words("", "kenntou");
+    assert_eq!(plain, "検討");
+    let (with, cands) = convert_with_words("けんとう\t拳闘\n", "kenntou");
+    assert_eq!(with, "拳闘");
+    assert!(cands.contains(&"検討".to_string()), "{cands:?}");
+}
+
+#[test]
+fn user_word_may_be_latin_and_takes_a_katakana_reading() {
+    let (with, _) = convert_with_words("アザアル\tAZALLY\n", "azaaruwomiru");
+    assert!(with.starts_with("AZALLY"), "{with}");
+}
+
+#[test]
+fn user_dictionary_text_is_parsed_leniently() {
+    let words = user_dictionary::parse("# 注釈\n\nつまの\t妻野\nbad line without tab\nabc\t英字の読みは捨てる\nケント\t健人\n");
+    let got: Vec<(&str, &str)> = words.iter().map(|w| (w.reading.as_str(), w.surface.as_str())).collect();
+    assert_eq!(got, vec![("つまの", "妻野"), ("けんと", "健人")]);
+}
+
+#[test]
+fn user_word_part_of_speech_is_the_third_column() {
+    let words = user_dictionary::parse("あ\t亜\nい\t伊\t名詞\nう\t宇\t固有名詞\nえ\t絵\tサ変名詞\nお\t尾\t動詞\n");
+    let got: Vec<UserPos> = words.iter().map(|w| w.pos).collect();
+    // the unknown part of speech drops only its own line
+    assert_eq!(got, vec![UserPos::Noun, UserPos::Noun, UserPos::Proper, UserPos::SahenNoun]);
+}
+
+#[test]
+fn user_word_takes_the_part_of_speech_it_was_given() {
+    let pos = model().pos();
+    for (name, want) in [("名詞", pos.noun_general), ("固有名詞", pos.noun_proper), ("サ変名詞", pos.noun_sahen)] {
+        let kb = WithUserWords::new(model(), &user_dictionary::parse(&format!("つまの\t妻野\t{name}\n")));
+        let reading: Vec<char> = "つまの".chars().collect();
+        let entry = kb.lookup(&reading).iter().find(|e| e.surface == "妻野").copied().unwrap();
+        assert_eq!((entry.lid, entry.rid), (want, want), "{name}");
+    }
+}
+
+#[test]
+fn ffi_user_dictionary_reaches_the_engine_and_can_be_taken_away() {
+    use kswime::presentation::ffi::*;
+    use std::ffi::CStr;
+    fn typed(e: *mut KswEngine) -> String {
+        unsafe {
+            ksw_clear(e);
+            ksw_push(e, c"tsumanosanwoyobu".as_ptr());
+            ksw_compose(e, 1);
+            CStr::from_ptr(ksw_rendered(e)).to_str().unwrap().to_string()
+        }
+    }
+    let e = ksw_new();
+    unsafe { ksw_set_user_dictionary(e, c"つまの\t妻野\n".as_ptr()) };
+    assert!(typed(e).starts_with("妻野"));
+    // the same text again reuses the built dictionary
+    unsafe { ksw_set_user_dictionary(e, c"つまの\t妻野\n".as_ptr()) };
+    assert!(typed(e).starts_with("妻野"));
+    // an empty text takes the words away
+    unsafe { ksw_set_user_dictionary(e, c"".as_ptr()) };
+    assert!(!typed(e).contains("妻野"));
+    unsafe { ksw_free(e) };
+}
+
+#[test]
+fn ffi_engines_share_one_history_and_it_can_be_saved_and_erased() {
+    use kswime::presentation::ffi::*;
+    use std::ffi::CStr;
+    fn typed(e: *mut KswEngine) -> String {
+        unsafe {
+            ksw_clear(e);
+            ksw_push(e, c"kaigi".as_ptr());
+            ksw_compose(e, 1);
+            CStr::from_ptr(ksw_rendered(e)).to_str().unwrap().to_string()
+        }
+    }
+    let (a, b) = (ksw_new(), ksw_new());
+    unsafe { ksw_reset_learning(a) };
+    assert_eq!(typed(b), "会議");
+    // the history loaded through one engine is the history of the other
+    unsafe { ksw_import_history(a, c"# kswime history v1\n#tick\t1\nw\tかいぎ\t懐疑\t3878\t1\t1\n".as_ptr()) };
+    assert_eq!(typed(b), "懐疑");
+    // and what one engine writes out is what the other has
+    let saved = unsafe { CStr::from_ptr(ksw_export_history(b)) }.to_str().unwrap().to_string();
+    assert!(saved.contains("w\tかいぎ\t懐疑\t3878"), "{saved}");
+    // resetting one engine's own learning (weights, token memory) leaves the shared history alone:
+    // every controller does it when it notices an erase, and none may wipe what was learned since
+    unsafe { ksw_reset_learning(b) };
+    assert_eq!(typed(a), "懐疑");
+    // erasing the history is its own call, made once, and forgets it for both
+    unsafe { ksw_clear_history(b) };
+    assert_eq!(typed(a), "会議");
+    assert_eq!(typed(b), "会議");
+    unsafe {
+        ksw_free(a);
+        ksw_free(b);
+    }
+}
+
+#[test]
+fn user_dictionary_leaves_other_conversions_alone() {
+    let (with, _) = convert_with_words("つまの\t妻野\n", "mitsumoriwoexceldetsukutta");
+    assert_eq!(with, "見積もりをexcelで作った");
 }
 
 // ---- learning --------------------------------------------------------------

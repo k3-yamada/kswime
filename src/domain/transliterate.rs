@@ -203,6 +203,13 @@ fn vowel_kana(c: &str, v: &str) -> String {
 }
 
 /// Katakana → hiragana, used as the lexicon key.
+/// Does `reading` carry the kana at `prefix_len - 1` on into a small kana
+/// (ぎ + ょ)?  That joins the two into one other sound, so a reading that
+/// continues this way does not continue a prefix ending there.
+pub fn joins_prefix_with_small_kana(reading: &str, prefix_len: usize) -> bool {
+    reading.chars().nth(prefix_len).is_some_and(|c| matches!(c, 'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゎ'))
+}
+
 pub fn katakana_to_hiragana(s: &str) -> String {
     s.chars().map(|c| match c { 'ァ'..='ヶ' => char::from_u32(c as u32 - 0x60).unwrap(), _ => c }).collect()
 }
@@ -516,6 +523,49 @@ fn consonant_alone(cons: &str) -> String {
         c => c_alone(c),
     });
     s
+}
+
+/// Half-width form of a full-width katakana character: the base character,
+/// plus a voiced (ﾞ) or semi-voiced (ﾟ) mark when the full-width one has it.
+fn halfwidth_katakana(c: char) -> Option<&'static str> {
+    Some(match c {
+        'ァ' => "ｧ", 'ア' => "ｱ", 'ィ' => "ｨ", 'イ' => "ｲ", 'ゥ' => "ｩ", 'ウ' => "ｳ", 'ェ' => "ｪ", 'エ' => "ｴ", 'ォ' => "ｫ", 'オ' => "ｵ",
+        'カ' => "ｶ", 'ガ' => "ｶﾞ", 'キ' => "ｷ", 'ギ' => "ｷﾞ", 'ク' => "ｸ", 'グ' => "ｸﾞ", 'ケ' => "ｹ", 'ゲ' => "ｹﾞ", 'コ' => "ｺ", 'ゴ' => "ｺﾞ",
+        'サ' => "ｻ", 'ザ' => "ｻﾞ", 'シ' => "ｼ", 'ジ' => "ｼﾞ", 'ス' => "ｽ", 'ズ' => "ｽﾞ", 'セ' => "ｾ", 'ゼ' => "ｾﾞ", 'ソ' => "ｿ", 'ゾ' => "ｿﾞ",
+        'タ' => "ﾀ", 'ダ' => "ﾀﾞ", 'チ' => "ﾁ", 'ヂ' => "ﾁﾞ", 'ッ' => "ｯ", 'ツ' => "ﾂ", 'ヅ' => "ﾂﾞ", 'テ' => "ﾃ", 'デ' => "ﾃﾞ", 'ト' => "ﾄ", 'ド' => "ﾄﾞ",
+        'ナ' => "ﾅ", 'ニ' => "ﾆ", 'ヌ' => "ﾇ", 'ネ' => "ﾈ", 'ノ' => "ﾉ",
+        'ハ' => "ﾊ", 'バ' => "ﾊﾞ", 'パ' => "ﾊﾟ", 'ヒ' => "ﾋ", 'ビ' => "ﾋﾞ", 'ピ' => "ﾋﾟ", 'フ' => "ﾌ", 'ブ' => "ﾌﾞ", 'プ' => "ﾌﾟ",
+        'ヘ' => "ﾍ", 'ベ' => "ﾍﾞ", 'ペ' => "ﾍﾟ", 'ホ' => "ﾎ", 'ボ' => "ﾎﾞ", 'ポ' => "ﾎﾟ",
+        'マ' => "ﾏ", 'ミ' => "ﾐ", 'ム' => "ﾑ", 'メ' => "ﾒ", 'モ' => "ﾓ",
+        'ャ' => "ｬ", 'ヤ' => "ﾔ", 'ュ' => "ｭ", 'ユ' => "ﾕ", 'ョ' => "ｮ", 'ヨ' => "ﾖ",
+        'ラ' => "ﾗ", 'リ' => "ﾘ", 'ル' => "ﾙ", 'レ' => "ﾚ", 'ロ' => "ﾛ", 'ヮ' => "ﾜ", 'ワ' => "ﾜ", 'ヲ' => "ｦ", 'ン' => "ﾝ",
+        'ヴ' => "ｳﾞ", 'ー' => "ｰ", '・' => "･", '「' => "｢", '」' => "｣", '、' => "､", '。' => "｡",
+        _ => return None,
+    })
+}
+
+/// Half-width katakana (F8).  Characters that are not full-width katakana
+/// (kanji, hiragana, ASCII) are left as they are.
+pub fn to_halfwidth_katakana(s: &str) -> String {
+    s.chars().fold(String::new(), |mut out, c| {
+        match halfwidth_katakana(c) {
+            Some(h) => out.push_str(h),
+            None => out.push(c),
+        }
+        out
+    })
+}
+
+/// Full-width alphanumerics and symbols (F9): printable ASCII moves to the
+/// full-width block and a space becomes the ideographic space.
+pub fn to_fullwidth_ascii(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ' ' => '\u{3000}',
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
 }
 
 #[cfg(test)]

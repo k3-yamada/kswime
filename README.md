@@ -35,9 +35,19 @@ kswime は切り替えをなくします。打鍵列の上に日本語の弧と�
 
 - **依存ゼロ。** 外部クレートなし（`cargo tree` は自分自身だけ）、外部 IME なし、実行時に読むファイルなし。辞書と統計モデルは実行ファイルに埋め込み、かな漢字変換も自前です。
 - **完全オフライン。** 外部通信はありません。学習データは平文 TSV でローカルに置かれ、シークレットモードで学習と記録を止められます。
-- **学習する。** 判定を直すと（F6 / F10 やトグル）、その語を覚えるだけでなく、判定器の重みがパーセプトロン更新で動きます。同じ傾向の入力が次から直ります。
+- **学習する。** 判定を直すと（F6 / F10 やトグル）、その語を覚えるだけでなく、判定器の重みがパーセプトロン更新で動きます。同じ傾向の入力が次から直ります。変換で別の候補を選んだときも、その語を覚えて次から先頭に出します（`history.tsv`。別の文でも効き、文節ごとに選んだ語も覚えます）。
+
+学習は 3 種類で、それぞれ別のファイルです。
+
+| ファイル | 学ぶこと | 単位 |
+|---|---|---|
+| `weights.tsv` | 日英の判定の重み（全体に効く） | 特徴 |
+| `corrections.tsv` | 語ごとの日英の訂正 | ローマ字の綴り |
+| `history.tsv` | 変換で選んだ語と、使った回数（予測の並べ替えにも使う） | (読み, 表記)、(前の語, 読み, 表記) |
+
+どれもシークレットモードでは学ばず、「学習をすべて消去」で消えます。
 - **カタカナ語と英語の橋渡し。** `komitto` と打てばコミットと commit の両方が候補に出ます。`server` と打てばサーバーが候補に出ます。
-- **軽い。** 起動 0.16 秒、常駐 107 MB、1 打鍵の判定遅延 p99 3.4 ms（Linux x86-64）。モデルは埋め込みバイト列をその場で参照し、複製しません。
+- **軽い。** 起動 0.1 秒、常駐 125 MB、1 打鍵の判定遅延 p99 1.7 ms（macOS、Apple Silicon）。モデルは埋め込みバイト列をその場で参照し、複製しません。
 
 設計の根拠（Meltype・Mozc・azooKey の調査と新方式）は [docs/DESIGN.md](docs/DESIGN.md)、層構成は [ARCHITECTURE.md](ARCHITECTURE.md) にあります。
 
@@ -46,7 +56,9 @@ kswime は切り替えをなくします。打鍵列の上に日本語の弧と�
 開発初期です。macOS で日常使用の検証を始めた段階で、設計と評価基盤は固まっていますが、利用者の記録による学習の評価はこれからです。
 
 - 動くもの: macOS IME（Input Method Kit）、CLI、端末 UI、C ABI
-- 未対応: Windows（TSF）、Linux（IBus / Fcitx）、推測変換、利用者辞書、誤打鍵補正、かな入力
+- 未対応: Windows（TSF）、Linux（IBus / Fcitx）、誤打鍵補正、かな入力
+- 推測変換: 末尾の日本語が 2 かな以上のとき、入力済みの読みで始まる、より長い語を、一番良い候補の直後に足します。打った音に続かない語（「開業」など）は除き、直前の語との接続コストと、確定履歴での使用頻度・直前の語の組で並べます。既定はオフで、macOS 版は入力メニューの「推測変換」で入れ、CLI は `--set predict=5` です
+- 利用者辞書: macOS 版は `~/Library/Application Support/Kswime/user-dictionary.tsv` に「読み⇥表記」を 1 行ずつ書くだけです（入力メニューの「ユーザー辞書を開く」）。辞書の語は同じ読みの普通の語より先に出ます
 - 採らないもの: クラウド変換、ニューラル変換、計算・郵便番号・絵文字などの特殊変換
 
 「英日混在入力に特化した IME」を目指し、全部入りは目指しません。
@@ -59,13 +71,13 @@ Xcode は不要です。Xcode Command Line Tools と rustup があれば動き�
 git clone https://github.com/k3-yamada/kswime.git
 cd kswime
 tools/fetch_data.sh                                                        # 公開データを data/raw/ へ（数分）
-cargo run --release --bin kswime-build-model -- data/raw data/model.bin   # 約 10 秒、63 MB
+cargo run --release --bin kswime-build-model -- data/raw data/model.bin   # 約 10 秒、70 MB
 macos/build.sh --install                                                   # ビルドして ~/Library/Input Methods へ
 ```
 
 システム設定 > キーボード > 入力ソースで Kswime を追加してください。
 
-`data/model.bin` はリポジトリに含まれません（60 MB の生成物で、`.gitignore` の対象です）。最初に上の `fetch_data.sh` と `kswime-build-model` でモデルを生成してください。生成せずに `cargo build --release` だけすると、`build.rs` が空の仮ファイルを置くため、辞書のない実行ファイルになります。CI の成果物からも取得できます。
+`data/model.bin` はリポジトリに含まれません（70 MB の生成物で、`.gitignore` の対象です）。最初に上の `fetch_data.sh` と `kswime-build-model` でモデルを生成してください。生成せずに `cargo build --release` だけすると、`build.rs` が空の仮ファイルを置くため、辞書のない実行ファイルになります。CI の成果物からも取得できます。
 
 操作は [macos/README.md](macos/README.md) にまとめています。主なキーは次のとおりです。
 
@@ -88,7 +100,7 @@ cargo build --release
 echo "mitsumorishowookutte" | ./target/release/kswime   # 行モード
 ```
 
-対話入力のキーは Enter 確定、Tab / Shift+Tab 候補の巡回、Ctrl+L 直前の語の日英を反転して学習、Ctrl+E 判定の理由、Ctrl+U 取消、Ctrl+C 終了です。`--weights FILE` と `--learn FILE` で重みと語ごとの訂正を保存・復元し、`--record FILE` で打鍵を記録します。
+対話入力のキーは Enter 確定、Tab / Shift+Tab 候補の巡回、Ctrl+L 直前の語の日英を反転して学習、Ctrl+E 判定の理由、Ctrl+U 取消、Ctrl+C 終了です。`--weights FILE` と `--learn FILE` で重みと語ごとの訂正を保存・復元し、`--record FILE` で打鍵を記録します。`--history FILE` で確定履歴（`history.tsv`）を読み込み、`replay --online` と `bench` の終了時に書き戻します。
 
 ## ライブラリとして使う
 
@@ -128,7 +140,7 @@ F6 / F10 で語の言語を直すと、直した経路を正解としてパー�
 
 ### 変換器
 
-かな漢字変換は N-best Viterbi で、Mozc の読み辞書（コスト 8,500 以下、読みごとに表記 6 件＋品詞ごとの最安 1 件）、接続行列（16 bit、量子化なし）、文節境界ペナルティ（boundary.def、segmenter.def）を使います。残る同音異義語の誤り（きのう→機能／昨日）は Mozc OSS 辞書のコストそのものに由来し、文脈なしでは Mozc も同じ順位です。候補巡回と学習で補います。
+かな漢字変換は N-best Viterbi で、Mozc の読み辞書（コスト 10,000 以下、読みごとに表記 10 件＋品詞ごとの最安 1 件）、接続行列（16 bit、量子化なし）、文節境界ペナルティ（boundary.def、segmenter.def）を使います。残る同音異義語の誤り（きのう→機能／昨日）は Mozc OSS 辞書のコストそのものに由来し、文脈なしでは Mozc も同じ順位です。候補巡回と学習で補います。
 
 英語辞書は Google Books Ngram（CC BY 3.0、hackerb9/gwordlist 経由）の上位 8 万語です。4 文字以下の語は SCOWL/ESDB の語かその活用形に限り、OCR 由来の雑音を除いています。技術語・口語・短縮形は `data/raw/en_extra.txt`（自作）で補います。
 
@@ -140,15 +152,17 @@ F6 / F10 で語の言語を直すと、直した経路を正解としてパー�
 |---|---|---|---|
 | tests/data/cases.tsv（独自） | 117 | 8.2 | 88.9% |
 | tests/data/mixed_bench.tsv（合成混在文） | 600 | 1.0 | 98.2% |
-| tests/data/ja_bench.tsv（日本語＋助詞、誤英語化の検査） | 1,000 | 1.9 | 99.5% |
+| tests/data/ja_bench.tsv（日本語＋助詞、誤英語化の検査） | 1,000 | 2.1 | 99.5% |
 | tests/data/convert.tsv（かな漢字変換） | 50 | 32.9 | 84.0% |
 
 学習の効果は再生で測ります。独自テスト 117 件を 5 周ぶん打った記録を `kswime replay` にかけると、学習なしで 9.2、`--online` で 3.9 でした。同じ文を繰り返す理想条件の値で、実際の文章ではこれより緩やかです。
 
+変換の履歴の効果は `tests/data/learn_bench.tsv`（既定では誤る同音異義語の 23 文）で測ります。`kswime replay tests/data/learn_bench.tsv` の訂正は 41 件（1,000 字あたり 131.0）、`--online --history h.tsv` で学びながらだと 13 件（41.5）、保存した履歴を読み込んで再生すると 4 件（12.8）でした。学んだ履歴を読み込んだ状態で評価 4 セットを回しても、下がりません（`convert.tsv` は 84.0% から 86.0% に上がりました）。
+
 ```sh
 kswime eval tests/data/cases.tsv -v                        # 訂正打鍵数と正解率
 kswime eval tests/data/cases.tsv --online --weights w.tsv  # 採点しながら学習し、重みを保存
-kswime replay typing-log.tsv --online                      # 記録の再生（学習ありで利用者の体験を再現）
+kswime replay typing-log.tsv --online                      # 記録の再生（学習ありで利用者の体験を再現。確定後の打ち直しも訂正に数える）
 kswime bench tests/data/cases.tsv --budget                 # 起動時間、常駐メモリ、1 打鍵の判定遅延。上限超過で終了コード 1
 ```
 
@@ -156,7 +170,7 @@ kswime bench tests/data/cases.tsv --budget                 # 起動時間、常�
 
 ## 資源の上限
 
-CPU、メモリ、サイズは常設の制約です。`kswime bench --budget` が起動 300 ms、常駐 120 MB、1 打鍵 p99 5 ms の上限を超えると失敗し、CI で強制しています。現状は起動 0.16 秒、常駐 107 MB、p99 3.4 ms です（Linux x86-64、独自 117 件）。バイナリは約 63 MB で、`kswime-build-model --max-ja-cost 7000 --max-surfaces 3` で約 32 MB まで落とせます。
+CPU、メモリ、サイズは常設の制約です。`kswime bench --budget` が起動 300 ms、常駐 130 MB、1 打鍵 p99 5 ms の上限を超えると失敗し、CI で強制しています。現状は起動 0.1 秒、常駐 125 MB、p99 1.7 ms です（macOS、独自 117 件）。バイナリは約 70 MB で、`kswime-build-model --max-ja-cost 7000 --max-surfaces 3` で約 42 MB まで落とせます。辞書の幅（コスト 10,000 以下・読みごと 10 件）はこれ以上広げても、メモリが増えるだけで、英語を日本語と誤判定する例が増えて正解率が下がります（独自 117 件の完全一致 89.7% → 12000/12 で 88.9% → 30000/30 で 88.0%）。
 
 ## 開発
 
@@ -166,6 +180,8 @@ cargo run --release --bin kswime-build-model -- data/raw data/model.bin
 cargo build --release
 cargo test --release
 ```
+
+画面操作が要る確認項目は [docs/MANUAL_CHECKS.md](docs/MANUAL_CHECKS.md) にまとめています。推測変換と確定履歴の学習の計画と進み具合は [docs/PLAN_PREDICT_HISTORY.md](docs/PLAN_PREDICT_HISTORY.md) です。推測変換の採点は `kswime predict-eval tests/data/predict_bench.tsv` です。
 
 CI（GitHub Actions）は Linux でモデル生成、テスト、評価 4 セット、依存方向の検査（domain と application が外側を参照しない）、C ABI スモーク、資源計測を行い、macOS で Kswime.app をコンパイルします。変更はブランチと PR で受け付けます。PR には評価 4 セットと `kswime bench` の値を書いてください。
 

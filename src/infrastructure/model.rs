@@ -25,7 +25,8 @@
 //!   en:     u32 n, (u8 wlen, word, u16 cost, u8 flags)*
 //!   loan:   u32 n, (u8 klen, loose_hiragana, u8 wlen, english, u8 flen, katakana, u8 rank)*  sorted by loose key
 
-use crate::domain::{EnWord, EnglishLexicon, JaEntry, JapaneseLexicon, Knowledge, LoanwordBridge, PosGrammar, PosIds, RomajiTable, COST_SCALE};
+use crate::domain::transliterate::joins_prefix_with_small_kana;
+use crate::domain::{Completion, EnWord, EnglishLexicon, JaEntry, JapaneseLexicon, Knowledge, LoanwordBridge, PosGrammar, PosIds, RomajiTable, COST_SCALE};
 
 pub(crate) const MAGIC: &[u8; 4] = b"KSWM";
 pub(crate) const VERSION: u32 = 3;
@@ -310,7 +311,34 @@ impl JapaneseLexicon for Model<'_> {
     fn max_reading_len(&self) -> usize {
         16
     }
+
+    fn completions(&self, prefix: &[char], limit: usize) -> Vec<Completion<'_>> {
+        let key: String = prefix.iter().collect();
+        let from = self.ja_index.partition_point(|r| r.0 < key.as_str());
+        let mut found: Vec<(&str, &JaEntry<'_>)> = Vec::new();
+        for r in self.ja_index[from..].iter().take(COMPLETION_SCAN_ROWS) {
+            if !r.0.starts_with(key.as_str()) {
+                break;
+            }
+            if r.0 != key && !joins_prefix_with_small_kana(r.0, prefix.len()) {
+                found.extend(self.ja[r.1 as usize..r.2 as usize].iter().map(|e| (r.0, e)));
+            }
+        }
+        found.sort_by_key(|(_, e)| e.cost);
+        let mut seen: Vec<&str> = Vec::new();
+        found.retain(|(_, e)| {
+            let fresh = !seen.contains(&e.surface);
+            seen.push(e.surface);
+            fresh
+        });
+        found.truncate(limit);
+        found.into_iter().map(|(reading, entry)| Completion { reading: reading.to_string(), entry }).collect()
+    }
 }
+
+/// Readings looked at, at most, when completing a prefix: a two-kana prefix
+/// can start many thousands of them, and the cheapest words are what matter.
+const COMPLETION_SCAN_ROWS: usize = 20_000;
 
 impl PosGrammar for Model<'_> {
     fn pos(&self) -> PosIds {

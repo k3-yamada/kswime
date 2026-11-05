@@ -1,6 +1,6 @@
 //! Build `data/model.bin` from public raw data.  No crates, only std.
 //!
-//!   kswime-build-model data/raw data/model.bin [--max-ja-cost 8000] [--max-surfaces 6]
+//!   kswime-build-model data/raw data/model.bin [--max-ja-cost 10000] [--max-surfaces 10]
 //!
 //! Expects in `data/raw/`:
 //!   mozc_dict00.txt … mozc_dict09.txt   (Mozc dictionary_oss, BSD-3)
@@ -38,8 +38,11 @@ fn main() {
     }
     let raw = Path::new(&args[0]);
     let out_path = Path::new(&args[1]);
-    let mut max_ja_cost = 8500i32;
-    let mut max_surfaces = 6usize;
+    // a wider dictionary finds more of the rarer kanji words.  Wider than this
+    // only adds memory and starts to read English as Japanese (cases.tsv exact
+    // 89.7% → 88.9% at 12000/12 → 88.0% at 30000/30); resident ≈ 125 MB of 130
+    let mut max_ja_cost = 10000i32;
+    let mut max_surfaces = 10usize;
     let mut max_en_words = 80000usize;
     let mut gen_bench_dir: Option<String> = None;
     let mut it = args[2..].iter();
