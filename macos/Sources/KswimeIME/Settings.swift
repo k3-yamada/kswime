@@ -95,6 +95,19 @@ final class Settings {
         try? Settings.userDictionaryTemplate.write(to: userDictionaryURL, atomically: true, encoding: .utf8)
     }
 
+    /// Add one word to the file (registering a word on the spot).  The engine
+    /// decides what a valid line is; false when the pair was not written.
+    @discardableResult
+    func addUserWord(reading: String, surface: String, using engine: Engine) -> Bool {
+        prepareUserDictionary()
+        let text = loadUserDictionary()
+        guard let added = engine.userDictionary(text, adding: reading, surface: surface) else { return false }
+        if added != text {
+            do { try added.write(to: userDictionaryURL, atomically: true, encoding: .utf8) } catch { return false }
+        }
+        return true
+    }
+
     /// The words the user chose, one history for the whole process (the
     /// engines share it), saved as plain text.
     var historyURL: URL { directory.appendingPathComponent("history.tsv") }
@@ -129,9 +142,12 @@ final class Settings {
         set { dict["secretMode"] = newValue; save() }
     }
 
-    func appendRecord(before: String, typed: String, committed: String) {
+    func appendRecord(before: String, typed: String, committed: String, changed: Bool) {
         guard recordTyping, !secretMode, !typed.isEmpty else { return }
-        let line = "\(before.replacingOccurrences(of: "\t", with: " "))\t\(typed)\t\(committed)\n"
+        // the fourth column tells a line the user put right ("chosen") from
+        // one accepted as first shown ("shown"), which may hold a mistake
+        // nobody noticed
+        let line = "\(before.replacingOccurrences(of: "\t", with: " "))\t\(typed)\t\(committed)\t\(changed ? "chosen" : "shown")\n"
         if let h = try? FileHandle(forWritingTo: recordURL) {
             h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
         } else {
@@ -153,6 +169,38 @@ final class Settings {
         }
     }
 
+    // MARK: learning shared by the controllers
+
+    /// What the engines have learned (corrections and weights), as last
+    /// published by any of them.  Every input controller owns an engine of
+    /// its own; without one shared copy, a controller that learned nothing
+    /// would write its empty state over what another had just learned.
+    private var sharedLearning: (corrections: String, weights: String)?
+    /// Bumped whenever the shared copy changes; a controller that has seen an
+    /// older value loads the copy again before it goes on.
+    private(set) var learningVersion = 0
+
+    /// The shared copy, read from the files the first time.
+    func currentLearning() -> (corrections: String, weights: String) {
+        if let shared = sharedLearning { return shared }
+        let loaded = (corrections: loadCorrections(), weights: loadWeights())
+        sharedLearning = loaded
+        return loaded
+    }
+
+    /// Make what one engine has learned the shared copy and write it to the
+    /// files.  False when it is what the copy already holds.
+    @discardableResult
+    func publishLearning(corrections: String, weights: String) -> Bool {
+        let now = currentLearning()
+        guard now.corrections != corrections || now.weights != weights else { return false }
+        sharedLearning = (corrections, weights)
+        learningVersion += 1
+        saveCorrections(corrections)
+        saveWeights(weights)
+        return true
+    }
+
     /// Bumped on every erase.  Each input controller owns its own engine, so
     /// a controller that sees an older value must drop its in-memory learning
     /// before it saves, or it would write the erased data back to disk.
@@ -161,6 +209,8 @@ final class Settings {
     /// Forget everything learned (weights, token memory, typing log).
     func eraseLearning() {
         for u in [correctionsURL, weightsURL, recordURL, historyURL] { try? FileManager.default.removeItem(at: u) }
+        sharedLearning = ("", "")
+        learningVersion += 1
         learningGeneration += 1
     }
 }

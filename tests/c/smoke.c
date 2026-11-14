@@ -29,6 +29,14 @@ int main(void) {
     ksw_set_user_dictionary(e, "つまの\t妻野\t固有名詞\n");
     ksw_push(e, "tsumanosan"); ksw_compose(e, 1);
     CHECK(strstr(ksw_rendered(e), "妻野") != NULL, "user dictionary word is converted");
+    /* taking learning back: nothing was learned in this composition yet */
+    ksw_undo_learning(e);
+    CHECK(ksw_undo_learning(e) == 0, "after undoing learning there is nothing left to undo");
+    /* registering on the spot: the reading of a piece, and a line added once */
+    CHECK(strcmp(ksw_piece_segment_kana(e, 0, 99), ksw_piece_kana(e, 0)) == 0, "a bunsetsu out of range reads as the whole piece");
+    CHECK(strcmp(ksw_user_dictionary_add(e, "", "つまの", "妻野"), "つまの\t妻野\n") == 0, "a word is added as one line");
+    CHECK(strcmp(ksw_user_dictionary_add(e, "つまの\t妻野\n", "ツマノ", "妻野"), "つまの\t妻野\n") == 0, "the same word is not added twice");
+    CHECK(ksw_user_dictionary_add(e, "", "tsumano", "妻野")[0] == 0, "a reading that is not kana is refused");
     ksw_set_user_dictionary(e, "");
     ksw_clear(e); ksw_push(e, "tsumanosan"); ksw_compose(e, 1);
     CHECK(strstr(ksw_rendered(e), "妻野") == NULL, "user dictionary can be taken away");

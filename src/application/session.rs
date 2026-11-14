@@ -25,6 +25,10 @@ pub enum Form {
 /// starts too many words to say anything.
 const PREDICT_MIN_KANA: usize = 2;
 
+/// A run of up to this many kana is remembered whole when the user chooses
+/// its candidate: longer ones are sentences, which do not come again.
+const CHOSEN_RUN_MAX_KANA: usize = 8;
+
 /// A word of fewer kana is not worth remembering: it is part of a longer one
 /// as often as it is a word.
 const RECORD_MIN_KANA: usize = 2;
@@ -68,6 +72,9 @@ pub struct InputSession<'k> {
     history: SharedHistory,
     /// the last content word committed, which the next one is counted after
     last_word: Option<String>,
+    /// What the engine knew before the current composition taught it
+    /// anything; `undo_learning` goes back to it.
+    undo: Option<LearnUndo>,
     /// keystroke languages the user forced in this composition
     forced: Vec<Option<Lang>>,
     /// keystrokes moved by boundary nudges (Shift+arrow): learned once, when
@@ -102,6 +109,7 @@ impl<'k> InputSession<'k> {
             seg_focus: None,
             history: new_shared(),
             last_word: None,
+            undo: None,
             forced: Vec::new(),
             nudged: Vec::new(),
             nudge_pending: false,
@@ -152,6 +160,7 @@ impl<'k> InputSession<'k> {
     /// word before it), and a word the user put in the place of the
     /// converter's own word is chosen, the converter's passed over.
     fn record_history(&mut self, pieces: &[Piece]) {
+        self.mark_learning();
         let history = self.history.clone();
         let mut hist = history.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut prev = self.last_word.clone();
@@ -171,6 +180,17 @@ impl<'k> InputSession<'k> {
                 Some(d) if *d != p.text => convert::align_words(self.kb, &typed, d),
                 _ => None,
             };
+            // The whole reading, as chosen: a short run is a word (or a word
+            // and its particle) the user will type alone again.  The words
+            // inside it cannot carry this: 案 and 石 are matched to suffix
+            // entries and skipped as function words, and 紙で is cut another
+            // way than the converter's 上|で.  Crediting each word inside with
+            // the whole gap was tried and made things worse (a word chosen
+            // once inside a longer run then won in unrelated sentences).
+            if let Some(d) = p.candidates.first().filter(|d| **d != p.text && p.predicted_reading.is_none() && (RECORD_MIN_KANA..=CHOSEN_RUN_MAX_KANA).contains(&typed.len())) {
+                hist.choose(&typed, &p.text, p.chosen_gap.min(i32::MAX as i64) as i32);
+                hist.pass_over(&typed, d);
+            }
             let mut at = 0;
             let mut default_at: Vec<(usize, usize, &convert::AlignedWord)> = Vec::new();
             if let Some(ds) = &default_words {
@@ -282,6 +302,10 @@ impl<'k> InputSession<'k> {
     }
 
     pub fn push(&mut self, c: char) {
+        // A new composition: what the one before it taught is kept for good.
+        if self.buffer.is_empty() {
+            self.undo = None;
+        }
         // Typing on ends a boundary adjustment: learn it now, once.
         self.settle_nudges();
         self.buffer.push(c);
@@ -313,6 +337,43 @@ impl<'k> InputSession<'k> {
         c
     }
 
+    /// Whether the user changed what the engine first showed for this
+    /// composition: chose another candidate (of a word or a bunsetsu), forced
+    /// a language or moved a boundary.  The typing log records it, so a line
+    /// accepted as shown can be told from a line the user put right.
+    pub fn user_changed(&self) -> bool {
+        self.choices.values().any(|&i| i > 0) || self.picks.values().any(|p| !p.is_empty()) || self.forced.iter().any(|f| f.is_some()) || !self.cuts.is_empty()
+    }
+
+    /// Replace keystrokes `[start, end)` with `text`: typing or deleting in
+    /// the middle of the composition, where the front-end's caret is.  What
+    /// the user forced for the keystrokes before `start` and after `end`
+    /// stays with them; candidate choices start again, as after any typing.
+    /// False when the range is not inside the buffer.
+    pub fn splice(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if start > end || end > self.buffer.len() {
+            return false;
+        }
+        if text.is_empty() {
+            self.discard_nudges();
+        } else {
+            self.settle_nudges();
+        }
+        let added: Vec<char> = text.chars().collect();
+        let n = added.len();
+        self.forced.splice(start..end, std::iter::repeat_n(None, n));
+        self.nudged.splice(start..end, std::iter::repeat_n(false, n));
+        self.buffer.splice(start..end, added);
+        // a cut at `p` separates keystroke `p - 1` from `p`
+        let len = self.buffer.len();
+        self.cuts = self.cuts.iter().filter(|&&p| p <= start || p >= end).map(|&p| if p >= end && p > start { p - (end - start) + n } else { p }).filter(|&p| p > 0 && p < len).collect();
+        self.cuts.dedup();
+        self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
+        true
+    }
+
     /// Force (or remove) a bunsetsu boundary before keystroke `pos` inside a
     /// Japanese run.  Returns false when `pos` is not strictly inside the
     /// buffer.  A cut that does not fall on a kana boundary of a Japanese run
@@ -338,6 +399,34 @@ impl<'k> InputSession<'k> {
         &self.cuts
     }
 
+    /// Another reading of the keystrokes `start..end` that converts more
+    /// cheaply than `kana`, the one the judge's path spelled.  None when the
+    /// keys have one reading (nearly always) or `kana` is already the best.
+    fn cheaper_reading(&self, start: usize, end: usize, kana: &str, left_rid: u16, eos: bool) -> Option<String> {
+        let raw: String = self.buffer[start..end].iter().collect::<String>().to_ascii_lowercase();
+        let readings = self.kb.romaji().convert_all(&raw);
+        if readings.len() < 2 {
+            return None;
+        }
+        let hist = self.lock_history();
+        let cost = |reading: &str| {
+            let chars: Vec<char> = reading.chars().collect();
+            convert::convert_ranked(self.kb, &chars, left_rid, eos, 1, self.config.use_boundary, &[], &hist).first().map_or(i64::MAX, |c| c.cost)
+        };
+        let typed = cost(kana);
+        readings.into_iter().filter(|r| r != kana).map(|r| (cost(&r), r)).filter(|(c, _)| *c < typed).min().map(|(_, r)| r)
+    }
+
+    /// The kana the keystrokes `start..end` spell, when they are a complete
+    /// kana sequence (the reading of one bunsetsu, for registering a word).
+    pub fn kana_of_keys(&self, start: usize, end: usize) -> Option<String> {
+        if start >= end || end > self.buffer.len() {
+            return None;
+        }
+        let raw: String = self.buffer[start..end].iter().collect();
+        self.kb.romaji().convert_exact(&raw.to_ascii_lowercase())
+    }
+
     /// The forced cuts that fall inside the Japanese run of keystrokes
     /// `start..end` (whose kana is `kana`), as kana positions.  A cut counts
     /// only where the keystrokes split into two complete kana sequences that
@@ -361,10 +450,11 @@ impl<'k> InputSession<'k> {
         for p in start + 1..end {
             let left: String = self.buffer[start..p].iter().collect();
             let right: String = self.buffer[p..end].iter().collect();
-            let (Some(l), Some(r)) = (table.convert_exact(&left), table.convert_exact(&right)) else { continue };
-            if format!("{l}{r}") != kana {
+            // either side may hold an `nn` with two readings; the run's kana says which
+            let rights = table.convert_all(&right);
+            let Some(l) = table.convert_all(&left).into_iter().find(|l| rights.iter().any(|r| kana.strip_prefix(l.as_str()) == Some(r.as_str()))) else {
                 continue;
-            }
+            };
             let kana_pos = l.chars().count();
             match splits.last_mut() {
                 Some(last) if last.1 == kana_pos => last.0 = p,
@@ -497,9 +587,37 @@ impl<'k> InputSession<'k> {
 
     // ---- composing ------------------------------------------------------
 
+    /// The composition to show.  While typing (`final_input == false`) it is
+    /// the same text Enter would commit: the screen never shows one
+    /// judgement and inserts another.  Only the styling differs: a short
+    /// last word is marked tentative, because the next keystroke may change it.
     pub fn compose(&self, final_input: bool) -> Vec<Piece> {
-        let a = if final_input { self.analyze_final() } else { self.analyze() };
-        self.compose_from(&a)
+        if final_input {
+            let a = self.analyze_final();
+            self.compose_from(&a)
+        } else {
+            self.compose_typing().1
+        }
+    }
+
+    /// `compose(false)` with the analysis it was built from.
+    ///
+    /// It used to be built from `analyze()`, whose undecided tail swallowed
+    /// the last few keystrokes and drew them as a placeholder (kana after
+    /// Japanese, as typed after English).  The placeholder and the committed
+    /// text differed on the last word of many inputs (漫画をよむ on screen,
+    /// 漫画を読む inserted; して on screen, site inserted).  `analyze()` stays
+    /// for callers that want the undecided tail itself.
+    pub fn compose_typing(&self) -> (Analysis, Vec<Piece>) {
+        let a = self.analyze_final();
+        let mut pieces = self.compose_from(&a);
+        let n = self.buffer.len();
+        if let Some(p) = pieces.last_mut() {
+            if p.lang != Lang::Neutral && p.end == n && p.end - p.start <= self.config.pending_max_len {
+                p.confidence = p.confidence.max(1);
+            }
+        }
+        (a, pieces)
     }
 
     pub fn compose_from(&self, a: &Analysis) -> Vec<Piece> {
@@ -535,13 +653,31 @@ impl<'k> InputSession<'k> {
                         end = segs[j].end;
                         j += 1;
                     }
-                    let kana_chars: Vec<char> = kana.chars().collect();
                     let eos = j >= segs.len();
+                    // The keys may spell more than one reading (`nn` before a
+                    // vowel: げんいん / げんにん).  The judge decides the
+                    // language; which reading is meant is the converter's
+                    // call, by what each reading converts to.
+                    if let Some(better) = self.cheaper_reading(start, end, &kana, prev_rid, eos) {
+                        kana = better;
+                    }
+                    let kana_chars: Vec<char> = kana.chars().collect();
                     let kana_cuts = self.kana_cuts(start, end, &kana);
                     let mut cands = {
                         let hist = self.lock_history();
                         convert::convert_ranked(self.kb, &kana_chars, prev_rid, eos, self.config.n_best, self.config.use_boundary, &kana_cuts, &hist)
                     };
+                    // What the user last chose for exactly this reading comes
+                    // first, whatever stands before it: a word typed on its
+                    // own (いし, かみで) has no company to tell 石 from 医師,
+                    // and the choice must not have to be made twice.
+                    {
+                        let hist = self.lock_history();
+                        if let Some(at) = hist.chosen(&kana_chars).and_then(|s| cands.iter().position(|c| c.surface == s)) {
+                            let chosen = cands.remove(at);
+                            cands.insert(0, chosen);
+                        }
+                    }
                     if eos && kana_chars.len() >= PREDICT_MIN_KANA && self.config.predict > 0 {
                         self.insert_predictions(&mut cands, &kana_chars, prev_rid);
                     }
@@ -570,6 +706,10 @@ impl<'k> InputSession<'k> {
                         }
                         _ => (Vec::new(), 0, (0, 0)),
                     };
+                    let chosen_gap = match (cands.first(), cands.get(selected)) {
+                        (Some(best), Some(chosen)) if selected > 0 => (chosen.cost - best.cost).max(0),
+                        _ => 0,
+                    };
                     pieces.push(Piece {
                         lang: Lang::Ja,
                         start,
@@ -585,6 +725,7 @@ impl<'k> InputSession<'k> {
                         seg_selected,
                         seg_kana,
                         predicted_reading,
+                        chosen_gap,
                     });
                     prev_lang = Some(Lang::Ja);
                     prev_rid = pos.noun_general;
@@ -883,6 +1024,7 @@ impl<'k> InputSession<'k> {
         if self.learning_paused {
             return;
         }
+        self.mark_learning();
         let e = self.corrections.entry(token.to_ascii_lowercase()).or_insert(0);
         match lang {
             Lang::En => *e = (*e - 2500).max(-7500),
@@ -899,8 +1041,19 @@ impl<'k> InputSession<'k> {
     pub fn force_language(&mut self, start: usize, end: usize, lang: Lang) -> String {
         let raw: String = self.buffer[start..end].iter().collect();
         let predicted = self.lattice(false).analyze();
+        let before = self.forced.clone();
         for k in start..end.min(self.forced.len()) {
             self.forced[k] = Some(lang);
+        }
+        // The keystrokes cannot be read in that language at all (`ok` as
+        // Japanese): the display would not change, so nothing is forced and
+        // nothing is learned.  A correction that had no effect must not stay
+        // in the memory.
+        if self.lattice(false).analyze_with_labels(&self.forced).is_none() {
+            self.forced = before;
+            return raw;
+        }
+        for k in start..end.min(self.nudged.len()) {
             // This word is learned right now; it is not a pending nudge too.
             self.nudged[k] = false;
         }
@@ -955,6 +1108,7 @@ impl<'k> InputSession<'k> {
             self.discard_nudges();
             return;
         }
+        self.mark_learning();
         let predicted = self.lattice(false).analyze();
         let labels: Vec<Option<Lang>> =
             self.forced.iter().zip(&self.nudged).map(|(lang, &nudged)| if nudged { *lang } else { None }).collect();
@@ -1041,7 +1195,42 @@ impl<'k> InputSession<'k> {
         if gold.segments.iter().map(|s| (s.start, s.end, s.lang)).eq(predicted.segments.iter().map(|s| (s.start, s.end, s.lang))) {
             return false;
         }
+        self.mark_learning();
         self.learner.update(&mut self.weights, &predicted.features, &gold.features)
+    }
+
+    // ---- taking learning back -------------------------------------------
+
+    /// Keep what the engine knows now, before the current composition
+    /// teaches it something (the first time only: the state to go back to is
+    /// the one before the composition's first lesson).
+    fn mark_learning(&mut self) {
+        if self.undo.is_none() {
+            let history = self.lock_history().clone();
+            self.undo = Some(LearnUndo { corrections: self.corrections.clone(), weights: self.weights.clone(), history });
+        }
+    }
+
+    /// Take back everything learned since the current composition began:
+    /// the corrected languages (F6/F10, moved boundaries), the weights they
+    /// moved and, after a commit, the words the commit counted.  The host
+    /// calls it when the user gives a composition up (Esc) or deletes what
+    /// was just committed: what the user did not stand by is not a lesson.
+    /// It works until the next composition begins; false when there is
+    /// nothing to take back.
+    pub fn undo_learning(&mut self) -> bool {
+        self.discard_nudges();
+        let Some(undo) = self.undo.take() else { return false };
+        // the strength setting lives among the weights and is not learned
+        let en_bias = self.weights.w[feat::EN_BIAS];
+        self.corrections = undo.corrections;
+        self.weights = undo.weights;
+        self.weights.w[feat::EN_BIAS] = en_bias;
+        *self.lock_history() = undo.history;
+        self.choices.clear();
+        self.picks.clear();
+        self.seg_focus = None;
+        true
     }
 
     // ---- commit ---------------------------------------------------------
@@ -1071,6 +1260,13 @@ impl<'k> InputSession<'k> {
         self.after_lang = None;
         pieces
     }
+}
+
+/// What `undo_learning` restores.
+struct LearnUndo {
+    corrections: HashMap<String, i32>,
+    weights: Weights,
+    history: History,
 }
 
 fn is_japanese_char(c: char) -> bool {

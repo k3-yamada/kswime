@@ -6,6 +6,7 @@
 //! characters at a high cost.
 
 use crate::domain::transliterate::loose_key;
+use crate::application::cues;
 use crate::application::history::History;
 use crate::domain::{Candidate, Knowledge, SegEnd};
 use std::collections::HashMap;
@@ -65,9 +66,26 @@ pub fn convert_with_cuts(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: 
 #[allow(clippy::too_many_arguments)]
 pub fn convert_ranked(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: usize, use_boundary: bool, cuts: &[usize], hist: &History) -> Vec<Candidate> {
     let cuts: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < kana.len()).collect();
-    let mut out = decode(kb, kana, left_rid, eos, n_best, use_boundary, LOAN_ENGLISH_COST, &cuts, hist);
+    let (mut out, stuck) = decode_full(kb, kana, left_rid, eos, n_best, use_boundary, LOAN_ENGLISH_COST, &cuts, hist, false);
     if kana.is_empty() {
         return out;
+    }
+    // Some kana found no word.  Romaji often leaves a long vowel out (bucho,
+    // not buchou): try again with a う allowed back in, and keep that reading
+    // when it is the cheaper one.  A run that converts as typed never gets here.
+    // The same goes for ょ / ゅ with no う after it: a run like べんきょ splits
+    // into short words (便器＋ょ) and does not look stuck.
+    let open_youon = kana.windows(2).any(|w| matches!(w[0], 'ょ' | 'ゅ') && !matches!(w[1], 'う' | 'ー')) || matches!(kana.last(), Some('ょ' | 'ゅ'));
+    if stuck || open_youon {
+        let (retried, _) = decode_full(kb, kana, left_rid, eos, n_best, use_boundary, LOAN_ENGLISH_COST, &cuts, hist, true);
+        if let (Some(a), Some(b)) = (retried.first(), out.first()) {
+            if a.cost < b.cost {
+                // what was typed stays within reach, after the corrected readings
+                let typed: Vec<Candidate> = out.into_iter().filter(|c| !retried.iter().any(|r| r.surface == c.surface)).collect();
+                out = retried;
+                out.extend(typed.into_iter().take(2));
+            }
+        }
     }
     // plain hiragana and katakana are always offered, then the English
     // rendering: the best path when loanword arcs are favoured (こみっとする →
@@ -259,9 +277,55 @@ fn segment_alternatives(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: b
 /// validated forced boundary positions (see `convert_with_cuts`).
 #[allow(clippy::too_many_arguments)]
 fn decode(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: usize, use_boundary: bool, loan_bias: i64, cuts: &[usize], hist: &History) -> Vec<Candidate> {
+    decode_full(kb, kana, left_rid, eos, n_best, use_boundary, loan_bias, cuts, hist, false).0
+}
+
+/// Extra cost of a word read with one う the user did not type (ぶちょ → 部長).
+pub const LONG_VOWEL_COST: i64 = 3000;
+/// Longest typed span tried with a う put back.
+pub const LONG_VOWEL_MAX_KANA: usize = 6;
+
+/// A kana after which a long vowel is often left out in romaji (bucho, tokyo).
+fn takes_long_u(c: char) -> bool {
+    matches!(
+        c,
+        'お' | 'こ' | 'そ' | 'と' | 'の' | 'ほ' | 'も' | 'よ' | 'ろ' | 'ご' | 'ぞ' | 'ど' | 'ぼ' | 'ぽ' | 'ょ'
+            | 'う' | 'く' | 'す' | 'つ' | 'ぬ' | 'ふ' | 'む' | 'ゆ' | 'る' | 'ぐ' | 'ず' | 'ぶ' | 'ぷ' | 'ゅ'
+    )
+}
+
+/// `span` with a う put after one or two of the kana that take one; each with
+/// how many were put in.
+pub fn long_vowel_readings(span: &[char]) -> Vec<(Vec<char>, i64)> {
+    let sites: Vec<usize> = (0..span.len()).filter(|&i| takes_long_u(span[i]) && span.get(i + 1) != Some(&'う')).collect();
+    let with = |at: &[usize]| {
+        let mut out = Vec::with_capacity(span.len() + at.len());
+        for (i, c) in span.iter().enumerate() {
+            out.push(*c);
+            if at.contains(&i) {
+                out.push('う');
+            }
+        }
+        out
+    };
+    let mut readings = Vec::new();
+    for (a, &i) in sites.iter().enumerate() {
+        readings.push((with(&[i]), 1));
+        for &j in &sites[a + 1..] {
+            readings.push((with(&[i, j]), 2));
+        }
+    }
+    readings
+}
+
+/// The decoder.  With `long_vowels`, a word may also be read with a う the
+/// user left out, at `LONG_VOWEL_COST` each.  The second value tells whether
+/// the best path had to pass a kana through unconverted.
+#[allow(clippy::too_many_arguments)]
+fn decode_full(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: usize, use_boundary: bool, loan_bias: i64, cuts: &[usize], hist: &History, long_vowels: bool) -> (Vec<Candidate>, bool) {
     let n = kana.len();
     if n == 0 {
-        return vec![Candidate { surface: String::new(), cost: 0, segs: Vec::new(), reading: None }];
+        return (vec![Candidate { surface: String::new(), cost: 0, segs: Vec::new(), reading: None }], false);
     }
     let k = n_best.max(1);
     let pos_ids = kb.pos();
@@ -276,7 +340,9 @@ fn decode(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: u
         for (len, e) in kb.prefixes(&kana[pos..], kb.max_reading_len()) {
             // a word the user chose before is cheaper by its bias
             let bias = if hist.is_empty() { 0 } else { hist.bias(&kana[pos..pos + len], e.surface) };
-            arcs.push((len, Some(e.surface), e.lid, e.rid, e.cost as i64 - bias as i64));
+            // and a word whose usual company is in the run, by the cue bonus
+            let near = cues::bonus(kana, pos, len, e.surface);
+            arcs.push((len, Some(e.surface), e.lid, e.rid, e.cost as i64 - bias as i64 - near));
         }
         // katakana reading of an English word → the English spelling itself
         // (こみっと → commit), as a noun; the kana→kanji N-best then offers it
@@ -291,6 +357,15 @@ fn decode(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: u
             for (rank, w) in kb.english_for_kana(&key).iter().take(3).enumerate() {
                 let ecost = kb.word(w).map(|e| e.cost as i64).unwrap_or(8000);
                 arcs.push((len, Some(*w), pos_ids.noun_sahen, pos_ids.noun_sahen, ecost + loan_bias + rank as i64 * 500));
+            }
+        }
+        if long_vowels {
+            for len in 2..=(n - pos).min(LONG_VOWEL_MAX_KANA) {
+                for (reading, put_in) in long_vowel_readings(&kana[pos..pos + len]) {
+                    for e in kb.lookup(&reading).iter().take(4) {
+                        arcs.push((len, Some(e.surface), e.lid, e.rid, e.cost as i64 + put_in * LONG_VOWEL_COST));
+                    }
+                }
             }
         }
         // pass-through single kana (unknown)
@@ -341,6 +416,7 @@ fn decode(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: u
         .collect();
     finals.sort();
     let mut out: Vec<Candidate> = Vec::new();
+    let mut best_passed_kana_through = false;
     for (cost, rank) in finals {
         // (surface, kana length, opens a bunsetsu), last word first
         let mut words: Vec<(String, usize, bool)> = Vec::new();
@@ -352,6 +428,9 @@ fn decode(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: u
                 Some(sf) => sf.to_string(),
                 None => kana[node - h.span..node].iter().collect(),
             };
+            if out.is_empty() && h.surface.is_none() {
+                best_passed_kana_through = true;
+            }
             words.push((sf, h.span, h.starts_seg));
             node = h.prev_node;
             r = h.prev_rank;
@@ -379,7 +458,7 @@ fn decode(kb: &dyn Knowledge, kana: &[char], left_rid: u16, eos: bool, n_best: u
             break;
         }
     }
-    out
+    (out, best_passed_kana_through)
 }
 
 /// Polite or progressive endings that Mozc also lists in katakana.

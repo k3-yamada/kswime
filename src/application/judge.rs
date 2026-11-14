@@ -14,6 +14,7 @@
 //! for a rendering the user accepted or corrected (used for learning and for
 //! the correction-keystroke metric).
 
+use crate::application::convert;
 use crate::application::weights::{feat, Config, Weights, N_FEATURES};
 use crate::domain::{Analysis, Context, Knowledge, Lang, Segment, COST_SCALE};
 use std::collections::HashMap;
@@ -268,6 +269,7 @@ impl<'a> Lattice<'a> {
                     && w[0].is_ascii_alphabetic()
                     && w[2].is_ascii_alphabetic()
                     && tok[k + 2..].iter().take_while(|c| c.is_ascii_alphabetic()).count() <= DOMAIN_LABEL_MAX
+                    && !self.reads_as_sentence_break(tok, k + 1)
             });
             // letters–digits–letters (i18n, k8s, h2o); "10ji" (10時) is not
             let letters = tok.iter().filter(|c| c.is_ascii_alphabetic()).count();
@@ -297,6 +299,26 @@ impl<'a> Lattice<'a> {
             }
             i = j;
         }
+    }
+
+    /// The `.` at `dot` of `tok` reads as the end of a Japanese sentence that
+    /// goes on (`kakuninsimasita.ok`, or `syoutisimasita.se` while the next
+    /// sentence is being typed), not as the dot of a domain or a file name:
+    /// the letters before it are complete kana and not an English word, and
+    /// the letters after it are romaji so far.  Such a token gets no
+    /// identifier arc; the ordinary Japanese and English arcs explain it.
+    fn reads_as_sentence_break(&self, tok: &[char], dot: usize) -> bool {
+        let table = self.kb.romaji();
+        let left: String = tok[..dot].iter().rev().take_while(|c| c.is_ascii_alphabetic()).collect::<Vec<_>>().into_iter().rev().collect();
+        let right: String = tok[dot + 1..].iter().take_while(|c| c.is_ascii_alphabetic()).collect();
+        if left.chars().chain(right.chars()).any(|c| c.is_ascii_uppercase()) {
+            return false;
+        }
+        if table.convert_exact(&left).is_none() || self.kb.word(&left).is_some() {
+            return false;
+        }
+        // romaji so far: complete kana, or one vowel short of it (`sess` → `sessa`)
+        ["", "a", "i", "u", "e", "o"].iter().any(|vowel| table.convert_exact(&format!("{right}{vowel}")).is_some())
     }
 
     fn add_arcs_from(&mut self, i: usize) {
@@ -381,6 +403,13 @@ impl<'a> Lattice<'a> {
             if rk > 0 {
                 common.push((feat::RARE_KANA as u8, rk as f32));
             }
+            // "ien|ika": the n ends a word as ん although a vowel follows
+            if raw_span.ends_with(b"n")
+                && !raw_span.ends_with(b"nn")
+                && matches!(run.get(pt.end), Some(b'a' | b'i' | b'u' | b'e' | b'o' | b'y'))
+            {
+                common.push((feat::JA_LOOSE_N as u8, 1.0));
+            }
             let bad_start = is_bad_start_kana(pt.kana[0]);
             let loan_strength: f32 = match self.kb.word(&raw) {
                 Some(w) if w.supplementary => 1.0,
@@ -420,6 +449,32 @@ impl<'a> Lattice<'a> {
                     });
                 }
             } else if pt.kana.len() >= self.cfg.ja_unknown_min_kana {
+                // No word reads like this.  With a long vowel put back it may
+                // be one (tokyo → とうきょう, bucho → ぶちょう): the same
+                // readings the converter tries, at the same price, so what is
+                // judged Japanese here is what gets converted there.
+                if pt.kana.len() <= convert::LONG_VOWEL_MAX_KANA {
+                    for (reading, put_in) in convert::long_vowel_readings(&pt.kana) {
+                        for e in self.kb.lookup(&reading).iter().take(2) {
+                            let mut f = common.clone();
+                            f.push((feat::JA_WORD as u8, (e.cost as i64 + put_in * convert::LONG_VOWEL_COST) as f32));
+                            self.push(Arc {
+                                start: i,
+                                end,
+                                lang: Lang::Ja,
+                                lid: e.lid,
+                                rid: e.rid,
+                                features: f,
+                                text: text.clone(),
+                                oov: false,
+                                bad_start,
+                                cap: false,
+                                pending: false,
+                                identifier: false,
+                            });
+                        }
+                    }
+                }
                 let mut f = common;
                 f.push((feat::JA_UNKNOWN_FLAG as u8, 1.0));
                 f.push((feat::JA_UNKNOWN_KANA as u8, pt.kana.len() as f32));
@@ -818,7 +873,9 @@ impl<'a> Lattice<'a> {
             (arc.start..arc.end).all(|k| match labels.get(k).copied().flatten() {
                 None => true,
                 Some(Lang::Neutral) => arc.lang == Lang::Neutral,
-                Some(l) => arc.lang == l || (arc.identifier && l == Lang::En),
+                // punctuation inside a forced range keeps its own (neutral) arc:
+                // forcing `sushi.mata` to Japanese must not ask the `.` to be Japanese
+                Some(l) => arc.lang == l || (arc.identifier && l == Lang::En) || (arc.lang == Lang::Neutral && !arc.identifier),
             })
         })?;
         Some(Analysis {

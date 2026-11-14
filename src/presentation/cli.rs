@@ -96,7 +96,7 @@ pub const HELP: &str = "kswime — 半角/全角キーのいらないローマ�
   kswime judge TEXT        区切り、候補、打鍵ごとの P(英語)
   kswime stream TEXT       1打鍵ずつの推移
   kswime eval FILE.tsv     訂正打鍵数と正解率（カテゴリ<TAB>入力<TAB>期待[<TAB>前文脈]）
-  kswime replay LOG.tsv    記録の再生（前文脈<TAB>入力<TAB>確定文。続く #edit 行は確定後の打ち直し）。--online で学習しながら
+  kswime replay LOG.tsv    記録の再生（前文脈<TAB>入力<TAB>確定文。続く #edit 行は確定後の打ち直し）。--online で学習しながら、--history FILE で選んだ語を覚えながら
   kswime predict-eval FILE.tsv  推測変換の採点（打鍵<TAB>狙いの語[<TAB>前文脈]）。hit@1/3/5 と MRR。既定で predict=5
   kswime weights           現在の重み一覧（名前、値、説明）
   kswime bench [FILE.tsv]  資源計測: 起動時間、常駐メモリ、1 打鍵の判定遅延 p50/p99（--budget で上限超過を終了コード 1 に）
@@ -149,8 +149,8 @@ pub fn stream(kb: &dyn Knowledge, o: &Opts) {
     let mut s = session(kb, o);
     for c in o.positional.join(" ").chars() {
         s.push(c);
-        let a = s.analyze();
-        let pieces = s.compose_from(&a);
+        // what the IME shows while typing
+        let (a, pieces) = s.compose_typing();
         let labels: String = a.p_en.iter().map(|p| if *p > 0.5 { 'E' } else { 'J' }).collect();
         println!("{:<24} {:<24} {} stable={}", s.buffer_string(), s.render(&pieces), labels, a.stable_prefix(0.9));
     }
@@ -345,7 +345,18 @@ pub fn correction_keystrokes(s: &InputSession, a: &crate::domain::Analysis, piec
     let no_bias = std::collections::HashMap::new();
     let lat = crate::application::judge::Lattice::build(s.kb(), s.weights(), s.config(), s.buffer(), s.context(), None, &no_bias, false);
     let Some(gold) = lat.analyze_matching(expected) else {
-        return a.segments.iter().filter(|x| x.lang != Lang::Neutral).count().max(1);
+        // one per stretch of one language, not per word: how finely the
+        // lattice cuts a Japanese stretch (なった or なっ|た) is not the
+        // user's work
+        let mut runs = 0;
+        let mut prev: Option<(Lang, usize)> = None;
+        for x in a.segments.iter().filter(|x| x.lang != Lang::Neutral) {
+            if prev != Some((x.lang, x.start)) {
+                runs += 1;
+            }
+            prev = Some((x.lang, x.end));
+        }
+        return runs.max(1);
     };
     let label = |an: &crate::domain::Analysis| -> Vec<Lang> {
         let mut v = vec![Lang::Neutral; n];
@@ -391,7 +402,10 @@ pub fn correction_keystrokes(s: &InputSession, a: &crate::domain::Analysis, piec
 /// correction keystrokes per 1,000 characters; with `--online` the weights
 /// learn from every line after it is scored (so the number measures what the
 /// user would have experienced).
-/// One line of a typing log: `before<TAB>typed<TAB>committed`.  A following
+/// One line of a typing log: `before<TAB>typed<TAB>committed`, and from the
+/// macOS shell a fourth column, `chosen` when the user changed what was first
+/// shown (a candidate, a language, a boundary) or `shown` when the line was
+/// accepted as it stood.  A following
 /// `#edit<TAB>committed<TAB>observed` line (written by the macOS shell when
 /// the user changed the committed text before typing on) replaces the
 /// expected text of the record it follows: the user's retyping is a
@@ -401,6 +415,9 @@ struct LogRecord<'a> {
     typed: &'a str,
     expected: String,
     edited: bool,
+    /// `Some(false)`: accepted as first shown, so the text may hold a mistake
+    /// nobody noticed; `None` for a log written before the column existed
+    chosen: Option<bool>,
 }
 
 fn parse_log(text: &str) -> Vec<LogRecord<'_>> {
@@ -419,7 +436,12 @@ fn parse_log(text: &str) -> Vec<LogRecord<'_>> {
         if f.len() < 3 || line.starts_with('#') {
             continue;
         }
-        out.push(LogRecord { before: f[0], typed: f[1], expected: f[2].to_string(), edited: false });
+        let chosen = match f.get(3) {
+            Some(&"chosen") => Some(true),
+            Some(&"shown") => Some(false),
+            _ => None,
+        };
+        out.push(LogRecord { before: f[0], typed: f[1], expected: f[2].to_string(), edited: false, chosen });
     }
     out
 }
@@ -431,6 +453,12 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
     let mut s = session(kb, o);
     let (mut lines, mut corr, mut chars, mut exact, mut edited, mut edited_corr) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut per_hundred: Vec<(usize, usize)> = Vec::new();
+    // why a wrong Japanese word was wrong, by what it would take to put right
+    let mut reach = [0usize; 5];
+    // lines accepted as first shown then (and not edited after) that come
+    // out differently now: one of the two is wrong, and the log cannot say
+    // which
+    let mut shown_differs = 0usize;
     for r in &records {
         s.clear();
         s.reset_context();
@@ -443,6 +471,17 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
         let c = correction_keystrokes(&s, &a, &pieces, &r.expected);
         if c == 0 {
             exact += 1;
+        } else if r.chosen == Some(false) && !r.edited {
+            shown_differs += 1;
+            if o.verbose {
+                print!("[当時のまま] ");
+            }
+        } else if !r.edited {
+            let why = reach_of(&mut s, &pieces, &r.expected);
+            reach[why as usize] += 1;
+            if o.verbose {
+                print!("{} ", why.tag());
+            }
         }
         if r.edited {
             edited += 1;
@@ -450,6 +489,9 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
             if o.verbose {
                 println!("edited  {:<30} {} → {}", r.typed, s.render(&pieces), r.expected);
             }
+        } else if o.verbose && c > 0 {
+            // what the engine gives now, and what was committed then
+            println!("miss {c:>2}  {:<30} {} → {}", r.typed, s.render(&pieces), r.expected);
         }
         lines += 1;
         corr += c;
@@ -462,7 +504,15 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
         last.1 += r.typed.chars().count();
         if o.online {
             s.learn_from_expected(&r.expected);
-            if o.history.is_some() {
+        }
+        // with a history file the line is committed as the user had it, so
+        // the words chosen are remembered for the lines that follow (without
+        // --online nothing else is learned: the weights stay as they are)
+        if o.history.is_some() {
+            if r.chosen == Some(false) && !r.edited {
+                // nobody chose this text: it teaches no choice
+                s.commit();
+            } else {
                 s.commit_as(&r.expected);
             }
         }
@@ -470,6 +520,15 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
     println!("lines {lines}  chars {chars}  corrections {corr}  corr/1000 {:.1}  exact {:.1}%", 1000.0 * corr as f64 / chars.max(1) as f64, 100.0 * exact as f64 / lines.max(1) as f64);
     if edited > 0 {
         println!("post-commit edits {edited} lines ({:.1}% of lines), {edited_corr} of the corrections", 100.0 * edited as f64 / lines.max(1) as f64);
+    }
+    if shown_differs > 0 {
+        println!("accepted as shown then, different now: {shown_differs} lines (counted above; either may be the mistake)");
+    }
+    if reach.iter().sum::<usize>() > 0 {
+        println!(
+            "wrong lines by what puts them right: a candidate of the word {}  candidates of its bunsetsu {}  words the dictionary has, not offered {}  not in the dictionary {}  other (language, several words) {}",
+            reach[0], reach[1], reach[2], reach[3], reach[4]
+        );
     }
     if per_hundred.len() > 1 {
         let trend: Vec<String> = per_hundred.iter().map(|(c, ch)| format!("{:.0}", 1000.0 * *c as f64 / (*ch).max(1) as f64)).collect();
@@ -480,7 +539,77 @@ pub fn replay(kb: &dyn Knowledge, o: &Opts) {
         if let Some(p) = &o.weights {
             let _ = std::fs::write(p, s.weights().to_tsv());
         }
-        save_history(&s, o);
+    }
+    save_history(&s, o);
+}
+
+/// What it would take to put a wrong line right, when one Japanese word of it
+/// is wrong and the rest is as expected.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// one of the word's own candidates is the expected text
+    Candidate = 0,
+    /// choosing other candidates for some of its bunsetsu gives it
+    Bunsetsu = 1,
+    /// the dictionary can spell it over this reading, but no candidate offers
+    /// it: the boundaries differ, or it ranks below what is listed
+    NotOffered = 2,
+    /// the dictionary cannot spell it over this reading
+    NotInDictionary = 3,
+    /// a wrong language, or more than one word wrong
+    Other = 4,
+}
+
+impl Reach {
+    fn tag(self) -> &'static str {
+        ["[候補]", "[文節]", "[未提示]", "[辞書外]", "[他]"][self as usize]
+    }
+}
+
+fn reach_of(s: &mut InputSession, pieces: &[Piece], expected: &str) -> Reach {
+    // the one piece that differs: the text before and after it is as expected
+    let exp: Vec<char> = expected.chars().collect();
+    let texts: Vec<Vec<char>> = pieces.iter().map(|p| p.text.chars().collect()).collect();
+    let mut found = None;
+    for i in 0..pieces.len() {
+        let before: Vec<char> = texts[..i].concat();
+        let after: Vec<char> = texts[i + 1..].concat();
+        if exp.len() >= before.len() + after.len() && exp.starts_with(&before) && exp.ends_with(&after) {
+            found = Some((i, exp[before.len()..exp.len() - after.len()].iter().collect::<String>()));
+            break;
+        }
+    }
+    let Some((i, want)) = found else { return Reach::Other };
+    let p = &pieces[i];
+    if p.lang != Lang::Ja || want.is_empty() {
+        return Reach::Other;
+    }
+    if p.candidates.iter().any(|c| *c == want) {
+        return Reach::Candidate;
+    }
+    // each bunsetsu's own candidates, taken in order along the expected text
+    if p.segs.len() > 1 {
+        let run = pieces[..i].iter().filter(|q| !q.candidates.is_empty()).count();
+        let mut lists: Vec<Vec<String>> = Vec::new();
+        for k in 0..p.segs.len() {
+            s.set_segment_focus(run, k);
+            let again = s.compose(true);
+            lists.push(again.get(i).map(|q| q.seg_candidates.clone()).unwrap_or_default());
+        }
+        fn fits(lists: &[Vec<String>], rest: &str) -> bool {
+            match lists.split_first() {
+                None => rest.is_empty(),
+                Some((first, more)) => first.iter().any(|c| !c.is_empty() && rest.starts_with(c.as_str()) && fits(more, &rest[c.len()..])),
+            }
+        }
+        if fits(&lists, &want) {
+            return Reach::Bunsetsu;
+        }
+    }
+    let kana: Vec<char> = p.kana.chars().collect();
+    match crate::application::convert::align_words(s.kb(), &kana, &want) {
+        Some(_) => Reach::NotOffered,
+        None => Reach::NotInDictionary,
     }
 }
 
@@ -553,8 +682,7 @@ pub fn bench(kb: &dyn Knowledge, o: &Opts, load_ms: u128) {
         for c in typed.chars() {
             let t = Instant::now();
             s.push(c);
-            let a = s.analyze();
-            let _ = s.compose_from(&a);
+            let _ = s.compose_typing(); // what the IME runs per keystroke
             lat.push(t.elapsed().as_secs_f64() * 1000.0);
             keys += 1;
         }
@@ -591,5 +719,12 @@ mod tests {
         assert_eq!((r[1].expected.as_str(), r[1].edited), ("それ", false));
         // a deletion (empty observed text) is not a correction target
         assert_eq!((r[2].expected.as_str(), r[2].edited), ("あれ", false));
+    }
+
+    #[test]
+    fn the_fourth_column_says_whether_the_user_changed_the_line() {
+        let r = parse_log("\tisi\t石\tchosen\n\tkore\tこれ\tshown\n\tare\tあれ\n");
+        assert_eq!(r.iter().map(|x| x.chosen).collect::<Vec<_>>(), vec![Some(true), Some(false), None]);
+        assert_eq!(r[0].expected, "石");
     }
 }

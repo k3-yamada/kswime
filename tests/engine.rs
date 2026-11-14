@@ -689,6 +689,64 @@ fn user_word_takes_the_part_of_speech_it_was_given() {
 }
 
 #[test]
+fn a_word_is_added_to_the_dictionary_text_once() {
+    // 空の辞書にも、改行で終わらない辞書にも 1 行で足す
+    assert_eq!(user_dictionary::add("", "つまの", "妻野").as_deref(), Some("つまの\t妻野\n"));
+    assert_eq!(user_dictionary::add("# 注釈\nあ\t亜", "つまの", "妻野").as_deref(), Some("# 注釈\nあ\t亜\nつまの\t妻野\n"));
+    // 同じ組は二度書かない。読みはカタカナでも同じ語
+    let text = "つまの\t妻野\t固有名詞\n";
+    assert_eq!(user_dictionary::add(text, "つまの", "妻野").as_deref(), Some(text));
+    assert_eq!(user_dictionary::add(text, "ツマノ", " 妻野 ").as_deref(), Some(text));
+    // 同じ読みの別の表記は足す
+    assert!(user_dictionary::add(text, "つまの", "妻乃").unwrap().ends_with("つまの\t妻乃\n"));
+    // 辞書の行にならない組は書かない
+    for (reading, surface) in [("", "妻野"), ("つまの", ""), ("tsumano", "妻野"), ("つまの", "妻\t野"), ("つまの", "妻\n野"), ("つまの", "# 妻野")] {
+        assert_eq!(user_dictionary::add(text, reading, surface), None, "{reading:?} {surface:?}");
+    }
+    // 足した辞書はそのまま読める
+    let added = user_dictionary::add("", "つまの", "妻野").unwrap();
+    let (with, _) = convert_with_words(&added, "tsumanosanwoyobu");
+    assert!(with.starts_with("妻野"), "{with}");
+}
+
+#[test]
+fn ffi_registers_the_reading_of_one_bunsetsu() {
+    use kswime::presentation::ffi::*;
+    use std::ffi::CStr;
+    let s = |p: *const std::ffi::c_char| unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string();
+    let e = ksw_new();
+    unsafe {
+        ksw_set_user_dictionary(e, c"".as_ptr());
+        ksw_push(e, c"kyouhaiitenkidesune".as_ptr());
+        let n = ksw_compose(e, 1);
+        assert_eq!(n, 1);
+        // 文節の読みをつなぐと、語全体の読みになる
+        let segs = ksw_piece_segment_count(e, 0);
+        assert!(segs > 1, "{segs}");
+        let joined: String = (0..segs).map(|j| s(ksw_piece_segment_kana(e, 0, j))).collect();
+        assert_eq!(joined, s(ksw_piece_kana(e, 0)));
+        assert_eq!(s(ksw_piece_segment_kana(e, 0, 0)), "きょうは");
+        // 範囲外の文節は語全体、日本語でない語は空
+        assert_eq!(s(ksw_piece_segment_kana(e, 0, 99)), s(ksw_piece_kana(e, 0)));
+        assert_eq!(s(ksw_piece_segment_kana(e, 7, 0)), "");
+        // 登録して辞書を渡し直すと、打ってあった文がその語で変換される
+        ksw_clear(e);
+        ksw_push(e, c"tsumanosanwoyobu".as_ptr());
+        ksw_compose(e, 1);
+        assert!(!s(ksw_rendered(e)).contains("妻野"));
+        let text = s(ksw_user_dictionary_add(e, c"".as_ptr(), c"つまの".as_ptr(), c"妻野".as_ptr()));
+        assert_eq!(text, "つまの\t妻野\n");
+        let c = std::ffi::CString::new(text).unwrap();
+        ksw_set_user_dictionary(e, c.as_ptr());
+        ksw_compose(e, 1);
+        assert!(s(ksw_rendered(e)).starts_with("妻野"), "{}", s(ksw_rendered(e)));
+        assert_eq!(s(ksw_user_dictionary_add(e, c"".as_ptr(), c"tsumano".as_ptr(), c"妻野".as_ptr())), "");
+        ksw_set_user_dictionary(e, c"".as_ptr());
+        ksw_free(e);
+    }
+}
+
+#[test]
 fn ffi_user_dictionary_reaches_the_engine_and_can_be_taken_away() {
     use kswime::presentation::ffi::*;
     use std::ffi::CStr;
@@ -757,11 +815,14 @@ fn user_dictionary_leaves_other_conversions_alone() {
 
 #[test]
 fn forcing_a_language_moves_the_weights_and_sticks() {
-    // unlearned: upper-case keystrokes carry no cost inside Japanese, so a
-    // capitalised abbreviation is read as kana
-    assert_eq!(convert("AInituite"), "愛について");
+    // with no cost on upper-case keystrokes inside Japanese (the weight as it
+    // was before 2026-11-14), a capitalised abbreviation is read as kana; the
+    // user's correction is what teaches the cost
+    assert_eq!(convert("AInituite"), "AIについて");
     let mut e = Engine::new(model());
+    e.set("UPPER_IN_JA", 0.0);
     e.push_str("AInituite");
+    assert_eq!(e.render(&e.compose(true)), "愛について");
     let before = e.weights().clone();
     let (tok, lang) = e.toggle_last_language().unwrap(); // flips "AInituite" as one run → En
     assert_eq!(lang, Lang::En);
@@ -828,13 +889,17 @@ fn commit_carries_context() {
 
 #[test]
 fn typing_keeps_short_tail_undecided() {
+    // the judge itself still leaves a short tail undecided ...
     let mut e = Engine::new(model());
     e.push_str("Please re");
     let a = e.analyze();
     assert!(a.segments.last().unwrap().pending);
     assert!(a.p_en[8] > 0.5);
+    // ... but the screen shows what Enter would commit, with the short last
+    // word marked tentative
     let p = e.compose(false);
-    assert_eq!(p.last().unwrap().confidence, 2);
+    assert_eq!(e.render(&p), e.render(&e.compose(true)));
+    assert!(p.last().unwrap().confidence >= 1);
     let mut e = Engine::new(model());
     e.push_str("kaigihazo");
     assert_eq!(e.render(&e.compose(false)), "会議はぞ");
@@ -1365,4 +1430,375 @@ fn stepping_in_english_or_outside_the_buffer_does_nothing() {
     assert_eq!(e.step_cut(13, true), None, "exc|el is English");
     assert_eq!(e.step_cut(99, true), None);
     assert!(e.cuts().is_empty());
+}
+
+// ---- Enter commits what is on screen ----------------------------------------
+
+/// Reported from daily use: the text shown while typing and the text Enter
+/// inserted differed ("して" on screen, "site" inserted).  The while-typing
+/// composition was built from a judgement with an undecided tail, the
+/// committed one from the final judgement.  They are one judgement now.
+#[test]
+fn the_screen_shows_what_enter_commits() {
+    // the last word is converted on screen, not left as a kana placeholder
+    for (typed, want) in [("manngawoyomu", "漫画を読む"), ("amazondekatta", "アマゾンで買った"), ("dockerwoinstallshita", "dockerをinstallした")] {
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        assert_eq!(e.render(&e.compose(false)), want, "{typed}");
+        let committed = e.commit();
+        assert_eq!(e.render(&committed), want, "{typed}");
+    }
+    // whatever the judgement is after English, screen and commit agree
+    let mut e = Engine::new(model());
+    e.set_context_from_text("the ");
+    e.push_str("site");
+    let shown = e.render(&e.compose(false));
+    let committed = e.commit();
+    assert_eq!(e.render(&committed), shown);
+}
+
+#[test]
+fn shown_equals_committed_on_every_case_and_prefix() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/cases.tsv");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut checked = 0;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let typed: Vec<char> = f[1].chars().collect();
+        for n in 1..=typed.len() {
+            let mut e = Engine::new(model());
+            if let Some(b) = f.get(3) {
+                if !b.is_empty() {
+                    e.set_context_from_text(b);
+                }
+            }
+            for c in &typed[..n] {
+                e.push(*c);
+            }
+            let shown = e.render(&e.compose(false));
+            let committed = e.commit();
+            assert_eq!(e.render(&committed), shown, "{:?} after {} keys", f[1], n);
+            checked += 1;
+        }
+    }
+    assert!(checked > 1000);
+}
+
+// ---- a period between sentences is not the dot of a domain -------------------
+
+#[test]
+fn a_sentence_after_a_period_stays_japanese_while_it_is_typed() {
+    // 2 文目の最初の数打鍵で、行全体がドメイン名（英字のまま）になっていた
+    let mut e = Engine::new(model());
+    e.push_str("syoutisimasita.");
+    for c in "sessyonnsyuuryousimasu.".chars() {
+        e.push(c);
+        let shown = e.render(&e.compose(false));
+        assert!(shown.starts_with("承知しました。"), "{:?} → {shown}", e.buffer_string());
+    }
+    assert_eq!(e.render(&e.compose(true)), "承知しました。セッション終了します。");
+}
+
+#[test]
+fn a_short_word_after_a_period_does_not_make_the_line_a_domain() {
+    for (typed, want) in [("kakuninsimasita.ok", "確認しました。ok"), ("arigatou.mata", "ありがとう。また")] {
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        assert_eq!(e.render(&e.compose(true)), want, "{typed}");
+    }
+}
+
+#[test]
+fn domains_and_file_names_are_still_identifiers() {
+    for typed in ["example.com", "main.rs", "node.js", "data.json", "foo.bar", "yahoo.co.jp", "toyama.lg.jp", "azally.jp", "www.google.com", "self.kb.romaji", "sushi.mata"] {
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        assert_eq!(e.render(&e.compose(true)), typed);
+    }
+}
+
+#[test]
+fn forcing_an_identifier_to_japanese_reads_across_its_period() {
+    // sushi は英単語でもあるので識別子のまま出る。F6 で日本語に直せる
+    let mut e = Engine::new(model());
+    e.push_str("sushi.mata");
+    let n = e.buffer().len();
+    e.force_language(0, n, Lang::Ja);
+    let shown = e.render(&e.compose(true));
+    assert!(shown.contains('。') && !shown.contains("sushi"), "{shown}");
+    assert_eq!(e.corrections().len(), 1);
+}
+
+#[test]
+fn forcing_what_cannot_be_read_changes_and_learns_nothing() {
+    // example.com は日本語として読めない。表示は変わらず、訂正の記憶にも残らない
+    let mut e = Engine::new(model());
+    e.push_str("example.com");
+    let before = e.weights().clone();
+    let n = e.buffer().len();
+    e.force_language(0, n, Lang::Ja);
+    assert_eq!(e.render(&e.compose(true)), "example.com");
+    assert!(e.corrections().is_empty(), "{:?}", e.corrections());
+    assert!(e.weights().w == before.w);
+}
+
+// ---- taking learning back ------------------------------------------------------
+
+#[test]
+fn a_correction_in_a_composition_given_up_is_taken_back() {
+    let mut e = Engine::new(model());
+    let before = e.weights().clone();
+    e.push_str("sushi.mata");
+    let n = e.buffer().len();
+    e.force_language(0, n, Lang::Ja);
+    assert_eq!(e.corrections().len(), 1);
+    // Esc: the host clears the composition and takes the lesson back
+    e.clear();
+    assert!(e.undo_learning());
+    assert!(e.corrections().is_empty());
+    assert!(e.weights().w == before.w);
+    // nothing more to take back
+    assert!(!e.undo_learning());
+}
+
+#[test]
+fn a_commit_deleted_right_after_teaches_nothing() {
+    use kswime::application::history::new_shared;
+    let mut e = Engine::new(model());
+    let shared = new_shared();
+    e.set_history(shared.clone());
+    // an earlier commit stays learned
+    e.push_str("kaigi");
+    e.commit();
+    let kept = shared.lock().unwrap().to_tsv();
+    assert!(kept.contains("会議"), "{kept}");
+    // this one is deleted right after: its words and its correction go
+    e.push_str("kenntousuru repo");
+    let n = e.buffer().len();
+    e.force_language(n - 4, n, Lang::Ja);
+    e.commit();
+    assert!(shared.lock().unwrap().to_tsv().contains("検討"));
+    assert!(!e.corrections().is_empty());
+    assert!(e.undo_learning());
+    assert_eq!(shared.lock().unwrap().to_tsv(), kept);
+    assert!(e.corrections().is_empty());
+}
+
+#[test]
+fn typing_on_keeps_what_the_composition_before_taught() {
+    let mut e = Engine::new(model());
+    e.push_str("sushi.mata");
+    let n = e.buffer().len();
+    e.force_language(0, n, Lang::Ja);
+    e.commit();
+    // the next composition has begun: the lesson is the user's for good
+    e.push('a');
+    assert!(!e.undo_learning());
+    assert_eq!(e.corrections().len(), 1);
+}
+
+#[test]
+fn taking_learning_back_keeps_the_strength_setting() {
+    let mut e = Engine::new(model());
+    e.push_str("sushi.mata");
+    let n = e.buffer().len();
+    e.force_language(0, n, Lang::Ja);
+    e.set_strength(kswime::Strength::Conservative);
+    let bias = e.weights().w[kswime::application::weights::feat::EN_BIAS];
+    assert!(e.undo_learning());
+    assert_eq!(e.weights().w[kswime::application::weights::feat::EN_BIAS], bias);
+}
+
+#[test]
+fn secret_mode_leaves_nothing_to_take_back() {
+    let mut e = Engine::new(model());
+    e.learning_paused = true;
+    e.push_str("sushi.mata");
+    let n = e.buffer().len();
+    e.force_language(0, n, Lang::Ja);
+    e.commit();
+    assert!(!e.undo_learning());
+}
+
+// ---- which kana an n spells ------------------------------------------------------
+
+#[test]
+fn nn_before_a_vowel_is_read_the_way_the_dictionary_knows() {
+    // IME の慣習どおり nn＋母音を「ん＋母音」と読む語
+    for (typed, want) in [("genninn", "原因"), ("kaizennann", "改善案"), ("hanni", "範囲"), ("tanni", "単位"), ("zenninn", "全員"), ("rennai", "恋愛")] {
+        assert_eq!(convert(typed), want, "{typed}");
+    }
+    // n を 1 つ省いた打ち方（こんにちは、あんない）も読める
+    for (typed, want) in [("konnichiha", "こんにちは"), ("annai", "案内"), ("minnnade", "みんなで")] {
+        assert_eq!(convert(typed), want, "{typed}");
+    }
+}
+
+#[test]
+fn a_single_n_before_a_vowel_spells_a_na_row_kana() {
+    // いえ＋に を いえん＋い と読んで「胃炎以下得る」になっていた
+    assert!(convert("ienikaeru").starts_with("家に"), "{}", convert("ienikaeru"));
+    // (in a long sentence the looser reading can still win: the cost is kept
+    // low because people do type 文面案 as bunmenan — see the typing log)
+    assert_eq!(convert("kinen"), "記念");
+    assert_eq!(convert("kinyuu"), "記入");
+}
+
+// ---- a long vowel left out in romaji ---------------------------------------------
+
+#[test]
+fn a_long_vowel_left_out_after_a_youon_is_put_back() {
+    for (typed, want) in [("bucho", "部長"), ("shacho", "社長"), ("benkyo", "勉強"), ("jugyo", "授業"), ("ryoko", "旅行"), ("nyuryoku", "入力")] {
+        assert_eq!(convert(typed), want, "{typed}");
+    }
+    assert_eq!(convert("yamadasanhabuchoninatta"), "山田さんは部長になった");
+    assert_eq!(convert("jugyowoukeru"), "授業を受ける");
+}
+
+#[test]
+fn a_word_that_reads_as_typed_is_not_given_a_long_vowel() {
+    // 拗音のあとに う が無いのが正しい語
+    for (typed, want) in [("jyosi", "女子"), ("kyoka", "許可"), ("kyonen", "去年"), ("syokuji", "食事"), ("kyori", "距離"), ("syorui", "書類"), ("chotto", "ちょっと")] {
+        assert_eq!(convert(typed), want, "{typed}");
+    }
+    // 長音を打った語はそのまま
+    assert_eq!(convert("jousi"), "上司");
+    assert_eq!(convert("kyouka"), "強化");
+}
+
+#[test]
+fn the_reading_as_typed_stays_among_the_candidates() {
+    let cands = candidates_of(model(), 0.0, "bucho");
+    assert_eq!(cands[0], "部長");
+    assert!(cands.contains(&"ぶちょ".to_string()), "{cands:?}");
+}
+
+#[test]
+fn a_place_name_typed_without_its_long_vowel_is_japanese_in_a_japanese_sentence() {
+    // 判定層も、長音を補えば語になる読みを日本語として扱う
+    assert_eq!(convert("kyotonotera"), "京都の寺");
+    // 英文の中、単独、大文字始まりは英語のまま
+    assert_eq!(convert("I live in tokyo"), "I live in tokyo");
+    assert_eq!(convert("tokyo station"), "tokyo station");
+    assert_eq!(convert("Kyoto"), "Kyoto");
+}
+
+// ---- capitals ---------------------------------------------------------------------
+
+#[test]
+fn an_all_capital_word_is_not_read_as_japanese() {
+    // AI → 愛、IME → イメ、CI → し になっていた（大文字のコストの初期値が 0 だった）
+    assert_eq!(convert("AI"), "AI");
+    assert_eq!(convert("IMEnosousa"), "IMEの操作");
+    assert_eq!(convert("noCIgadousasita"), "のCIが動作した");
+    // 先頭だけ大文字の日本語（自動大文字化など）は日本語のまま
+    assert_eq!(convert("Toukyouniiku"), "東京に行く");
+    assert_eq!(convert("Kyouhaame"), "今日は雨");
+}
+
+// ---- a word may end at the first of a doubled consonant ---------------------------
+
+#[test]
+fn a_verb_stem_ending_in_a_small_tsu_is_found_inside_a_sentence() {
+    // に・なっ・たり・する が読めず、nin + at（英語）+ たりする になっていた（実使用の記録から）
+    let out = convert("ninattarisuru");
+    assert!(!out.contains("at") && out.ends_with("ったりする"), "{out}");
+    assert_eq!(convert("dameninattarisuru"), "だめになったりする");
+    // 促音を含む普通の語はそのまま
+    for (typed, want) in [("gakkou", "学校"), ("kitte", "切って"), ("kyoutoniitta", "京都に行った"), ("happyou", "発表"), ("zasshi", "雑誌")] {
+        assert_eq!(convert(typed), want, "{typed}");
+    }
+}
+
+
+#[test]
+fn a_doubled_consonant_alone_is_not_a_small_tsu() {
+    // the end point at the first of a doubled consonant (なっ|た) needs a
+    // kana before it
+    for typed in ["kk", "tt", "cc", "bcc", "www", "hhmm", "yyyy", "mmdd", "hmmm"] {
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        assert_eq!(e.render(&e.compose(true)), typed);
+    }
+    let mut e = Engine::new(model());
+    e.push_str("hitoniattarisuru");
+    assert_eq!(e.render(&e.compose(true)), "人に会ったりする");
+}
+
+#[test]
+fn a_typo_in_the_middle_is_fixed_without_retyping_the_rest() {
+    let mut e = Engine::new(model());
+    // かいご for かいぎ, with the rest of the sentence already typed
+    e.push_str("asitanokaigonisankasimasu");
+    let wrong = e.render(&e.compose(true));
+    assert!(!wrong.contains("会議"), "{wrong}");
+    // the caret after "kaigo": delete one keystroke, type the right one
+    let at = "asitanokaigo".len();
+    assert!(e.splice(at - 1, at, ""));
+    assert!(e.splice(at - 1, at - 1, "i"));
+    assert_eq!(e.buffer_string(), "asitanokaiginisankasimasu");
+    assert_eq!(e.render(&e.compose(true)), "明日の会議に参加します");
+    // a range outside the buffer changes nothing
+    assert!(!e.splice(3, 99, "x"));
+    assert!(!e.splice(5, 4, "x"));
+    assert_eq!(e.buffer_string(), "asitanokaiginisankasimasu");
+}
+
+#[test]
+fn a_forced_boundary_after_an_insertion_moves_with_its_keystrokes() {
+    let mut e = Engine::new(model());
+    e.push_str(LONG_RUN);
+    let before = first_ja(&e).text;
+    // typing at the front and deleting it again leaves the line as it was
+    assert!(e.splice(0, 0, "a"));
+    assert!(e.splice(0, 1, ""));
+    assert_eq!(first_ja(&e).text, before);
+}
+
+#[test]
+fn a_chosen_short_word_comes_first_the_next_time() {
+    // 案 and 石 are matched to suffix entries, 紙で is cut differently from the
+    // converter's 上|で: each used to be forgotten
+    for (typed, want) in [("isi", "石"), ("kamide", "紙で"), ("kannji", "漢字"), ("ann", "案")] {
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        let p = first_ja(&e);
+        assert_ne!(p.text, want, "{typed} already gives {want}");
+        let i = p.candidates.iter().position(|c| c == want).unwrap_or_else(|| panic!("{want} is not offered for {typed}: {:?}", p.candidates));
+        assert!(e.select_candidate(0, i));
+        e.commit();
+        // right after itself, and at the start of a line
+        e.push_str(typed);
+        assert_eq!(first_ja(&e).text, want, "{typed} after {want}");
+        e.clear();
+        e.reset_context();
+        e.push_str(typed);
+        assert_eq!(first_ja(&e).text, want, "{typed}");
+        // choosing the old first candidate again brings it back
+        let old = p.text.clone();
+        let i = first_ja(&e).candidates.iter().position(|c| *c == old).unwrap();
+        assert!(e.select_candidate(0, i));
+        e.commit();
+        e.reset_context();
+        e.push_str(typed);
+        assert_eq!(first_ja(&e).text, old, "{typed} back to {old}");
+    }
+}
+
+#[test]
+fn the_engine_tells_a_line_the_user_changed_from_one_accepted_as_shown() {
+    let mut e = Engine::new(model());
+    e.push_str("isi");
+    e.compose(true);
+    assert!(!e.user_changed());
+    assert!(e.next_candidate(0, 1));
+    assert!(e.user_changed());
+    e.commit();
+    e.push_str("kore");
+    assert!(!e.user_changed(), "a new composition starts unchanged");
+    e.force_language(0, 4, Lang::En);
+    assert!(e.user_changed());
 }

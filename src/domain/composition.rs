@@ -123,6 +123,11 @@ pub struct Piece {
     /// The reading of the shown text when it is a prediction (it reads more
     /// than was typed); `None` otherwise.
     pub predicted_reading: Option<String>,
+    /// How much dearer the shown candidate is than the converter's own first
+    /// choice (0 when it is the first choice, or its cost is not known).
+    /// What the user chose over the first choice must be made cheaper by at
+    /// least this much to come first the next time.
+    pub chosen_gap: i64,
 }
 
 impl Piece {
@@ -142,6 +147,7 @@ impl Piece {
             seg_selected: 0,
             seg_kana: (0, 0),
             predicted_reading: None,
+            chosen_gap: 0,
         }
     }
 }

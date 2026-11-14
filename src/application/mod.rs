@@ -8,6 +8,7 @@
 //! * `weights`  — feature weights, structural config, strength presets
 
 pub mod convert;
+pub mod cues;
 pub mod history;
 pub mod judge;
 pub mod learn;

@@ -139,6 +139,25 @@ pub unsafe extern "C" fn ksw_backspace(e: *mut KswEngine) -> c_int {
     unsafe { &mut *e }.session.backspace().is_some() as c_int
 }
 
+/// 1 when the user changed what was first shown for this composition (chose
+/// a candidate, forced a language, moved a boundary); call before `ksw_commit`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_user_changed(e: *mut KswEngine) -> c_int {
+    unsafe { &*e }.session.user_changed() as c_int
+}
+
+/// Replace keystrokes `[start, end)` with `text` (typing or deleting at a
+/// caret inside the composition).  Returns 0 when the range is not inside
+/// the buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_splice(e: *mut KswEngine, start: c_int, end: c_int, text: *const c_char) -> c_int {
+    let e = unsafe { &mut *e };
+    if start < 0 || end < 0 {
+        return 0;
+    }
+    e.session.splice(start as usize, end as usize, unsafe { cstr(text) }) as c_int
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ksw_clear(e: *mut KswEngine) {
     unsafe { &mut *e }.session.clear();
@@ -163,8 +182,15 @@ pub unsafe extern "C" fn ksw_buffer(e: *mut KswEngine) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ksw_compose(e: *mut KswEngine, final_input: c_int) -> c_int {
     let e = unsafe { &mut *e };
-    let a = if final_input != 0 { e.session.analyze_final() } else { e.session.analyze() };
-    e.pieces = e.session.compose_from(&a);
+    // while typing, the pieces are the ones Enter would commit (see compose_typing)
+    let (a, pieces) = if final_input != 0 {
+        let a = e.session.analyze_final();
+        let p = e.session.compose_from(&a);
+        (a, p)
+    } else {
+        e.session.compose_typing()
+    };
+    e.pieces = pieces;
     e.p_en = a.p_en;
     e.strings.clear();
     e.rendered = CString::new(e.session.render(&e.pieces)).unwrap();
@@ -256,6 +282,22 @@ pub unsafe extern "C" fn ksw_piece_segment_utf16_end(e: *mut KswEngine, i: c_int
     let Some(p) = e.pieces.get(i as usize) else { return -1 };
     let Some(s) = p.segs.get(j as usize) else { return -1 };
     p.text.chars().take(s.chars).map(char::len_utf16).sum::<usize>() as c_int
+}
+
+/// The reading (hiragana) of bunsetsu `j` of Japanese piece `i`; of the whole
+/// piece when it has no bunsetsu or `j` is out of range.  "" for other pieces.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_piece_segment_kana(e: *mut KswEngine, i: c_int, j: c_int) -> *const c_char {
+    let e = unsafe { &mut *e };
+    let kana = e.pieces.get(i as usize).filter(|p| p.lang == Lang::Ja).map(|p| {
+        let part = usize::try_from(j).ok().and_then(|j| {
+            let end = p.segs.get(j)?.key_end;
+            let start = if j == 0 { p.start } else { p.segs[j - 1].key_end };
+            e.session.kana_of_keys(start, end)
+        });
+        part.unwrap_or_else(|| p.kana.clone())
+    });
+    e.keep(kana.unwrap_or_default())
 }
 
 /// Move the bunsetsu boundary at keystroke `pos` of a Japanese run by one
@@ -515,6 +557,36 @@ fn user_knowledge(text: &str) -> &'static dyn Knowledge {
 pub unsafe extern "C" fn ksw_set_user_dictionary(e: *mut KswEngine, text: *const c_char) {
     let e = unsafe { &mut *e };
     e.session.set_knowledge(user_knowledge(unsafe { cstr(text) }));
+}
+
+/// The user dictionary text `text` with the word `reading<TAB>surface` added
+/// (unchanged when it is already there), for the host to save and hand back
+/// to `ksw_set_user_dictionary`.  "" when the pair cannot be a dictionary
+/// line (empty side, reading not kana, tab or line break in the surface).
+///
+/// # Safety
+/// `e` must come from `ksw_new`; the strings NUL-terminated or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_user_dictionary_add(
+    e: *mut KswEngine,
+    text: *const c_char,
+    reading: *const c_char,
+    surface: *const c_char,
+) -> *const c_char {
+    let e = unsafe { &mut *e };
+    let added = unsafe { user_dictionary::add(cstr(text), cstr(reading), cstr(surface)) };
+    e.keep(added.unwrap_or_default())
+}
+
+/// Take back what was learned since the current composition began (see
+/// `InputSession::undo_learning`): for Esc on a composition, and for a
+/// Backspace or an undo right after a commit.  1 when something was taken back.
+///
+/// # Safety
+/// `e` must come from `ksw_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_undo_learning(e: *mut KswEngine) -> c_int {
+    unsafe { &mut *e }.session.undo_learning() as c_int
 }
 
 /// Learned corrections as `token<TAB>bias` lines (the host persists them).

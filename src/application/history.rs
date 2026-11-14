@@ -117,6 +117,17 @@ impl History {
         self.word(reading, surface).map_or(0, |w| w.bias)
     }
 
+    /// What the user last chose for the whole `reading`, if anything: the
+    /// surface that should come first when just this reading is typed again.
+    pub fn chosen(&self, reading: &[char]) -> Option<&str> {
+        self.words
+            .iter()
+            .flat_map(|(surface, list)| list.iter().map(move |w| (surface, w)))
+            .filter(|(_, w)| w.bias > 0 && w.reading == reading)
+            .max_by_key(|(_, w)| w.last)
+            .map(|(surface, _)| surface.as_str())
+    }
+
     /// How often the word was committed.
     pub fn uses(&self, reading: &[char], surface: &str) -> u32 {
         self.word(reading, surface).map_or(0, |w| w.count)

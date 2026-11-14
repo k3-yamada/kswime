@@ -18,7 +18,9 @@ enum Mode {
 
 @objc(KswimeInputController)
 final class KswimeInputController: IMKInputController {
-    private let engine = Engine()
+    /// The engine the keys go to: the controller's own, or, while a word is
+    /// being registered, the one the new word's surface is composed in.
+    private var engine = Engine()
     private let panel = CandidatePanel()
     private var mode: Mode = .auto
     /// The user is editing the composition (Space on a Japanese run, or an
@@ -34,6 +36,32 @@ final class KswimeInputController: IMKInputController {
     /// piece with one bunsetsu).  Clamped on use: a re-render can change how
     /// many bunsetsu a piece has.
     private var segFocus = 0
+
+    /// Where typing and Backspace act while the composition is still being
+    /// typed (before Space): a keystroke position inside it, or nil for its
+    /// end.  Left / Right move it from word to word, so a slip in the middle
+    /// of a long line is put right without deleting what follows it.
+    private var caret: Int?
+
+    /// Keystroke positions the caret stops at: the ends of words and bunsetsu.
+    private func caretStops() -> [Int] {
+        var stops: Set<Int> = [0, engine.bufferLength]
+        for p in lastPieces {
+            stops.insert(p.start)
+            stops.insert(p.end)
+            for s in p.segments { stops.insert(s.keyEnd) }
+        }
+        return stops.sorted()
+    }
+
+    private func moveCaret(_ step: Int, _ client: IMKTextInput) {
+        let total = engine.bufferLength
+        let now = caret ?? total
+        let stops = caretStops()
+        guard let next = step < 0 ? stops.last(where: { $0 < now }) : stops.first(where: { $0 > now }) else { return }
+        caret = next >= total ? nil : next
+        render(client)
+    }
 
     /// The focused bunsetsu of `piece`, kept inside its range.
     private func currentSeg(_ piece: Int) -> Int {
@@ -61,6 +89,7 @@ final class KswimeInputController: IMKInputController {
     private enum EditStart { case first, last }
 
     private func beginEditing(_ client: IMKTextInput, start: EditStart = .last) {
+        caret = nil
         if !candidateMode {
             candidateMode = true
             render(client)   // final judgement; piece indexes may change
@@ -166,11 +195,79 @@ final class KswimeInputController: IMKInputController {
         render(client)
     }
 
+    // MARK: - Registering a word on the spot (F5)
+
+    /// A word is being registered: `reading` is the focused word's (or
+    /// bunsetsu's) kana, and the user now types its surface the usual way, in
+    /// an engine of its own.  `outer` keeps the composition the word came
+    /// from; Return writes the word to the user dictionary and goes back to
+    /// it, so the line that was being typed is converted with the new word.
+    private struct Registration {
+        let outer: Engine
+        var reading: String
+    }
+    private var registration: Registration?
+
+    /// Something is on screen as marked text.
+    private var composing: Bool { registration != nil || !engine.isEmpty }
+
+    private func beginRegistration(_ client: IMKTextInput) {
+        guard registration == nil, !engine.isEmpty else { return }
+        beginEditing(client)
+        guard let i = focusedIndex, lastPieces[i].lang == .japanese else { return }
+        let p = lastPieces[i]
+        let reading = p.segments.count > 1 ? engine.segmentKana(piece: i, seg: currentSeg(i)) : p.kana
+        guard !reading.isEmpty else { return }
+        let inner = Engine()
+        inner.setStrength(Settings.shared.strength)
+        inner.setUserDictionary(Settings.shared.loadUserDictionary())
+        // choosing the kanji of a new word is not how the user writes prose
+        inner.setLearningPaused(true)
+        registration = Registration(outer: engine, reading: reading)
+        engine = inner
+        caret = nil
+        candidateMode = false
+        focus = nil
+        segFocus = 0
+        render(client)
+    }
+
+    /// Back to the composition the word came from.  With a `surface`, the
+    /// word goes to the user dictionary first.
+    private func endRegistration(surface: String?) {
+        guard let reg = registration else { return }
+        registration = nil
+        engine = reg.outer
+        caret = nil
+        candidateMode = false
+        focus = nil
+        segFocus = 0
+        if let surface = surface {
+            Settings.shared.addUserWord(reading: reg.reading, surface: surface, using: engine)
+            engine.setUserDictionary(Settings.shared.loadUserDictionary())
+        }
+    }
+
+    /// Backspace before any surface is typed shortens the reading from its
+    /// end (つまのさんが → つまの); nothing left cancels.
+    private func trimRegistrationReading(_ client: IMKTextInput) {
+        guard var reg = registration else { return }
+        reg.reading.removeLast()
+        if reg.reading.isEmpty {
+            endRegistration(surface: nil)
+        } else {
+            registration = reg
+        }
+        render(client)
+    }
+
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
         engine.setStrength(Settings.shared.strength)
-        engine.importCorrections(Settings.shared.loadCorrections())
-        engine.importWeights(Settings.shared.loadWeights())
+        let learned = Settings.shared.currentLearning()
+        engine.importCorrections(learned.corrections)
+        engine.importWeights(learned.weights)
+        seenLearningVersion = Settings.shared.learningVersion
         engine.setUserDictionary(Settings.shared.loadUserDictionary())
         applyPrediction()
         Settings.shared.loadHistoryOnce(into: engine)
@@ -200,14 +297,42 @@ final class KswimeInputController: IMKInputController {
     /// Generation of the learned data this controller's engine was loaded from.
     private var seenLearningGeneration = Settings.shared.learningGeneration
 
+    /// Version of the shared learning this controller's engine holds.
+    private var seenLearningVersion = 0
+
+    /// Hand what this engine has learned to the other controllers and the
+    /// files (after a commit, an undo, and when the controller is left).
+    private func publishLearning() {
+        // nothing is learned in secret mode or while registering a word, and
+        // an engine that has not caught up with the others must not write
+        // its older state over theirs
+        guard !Settings.shared.secretMode, registration == nil,
+              seenLearningVersion == Settings.shared.learningVersion,
+              seenLearningGeneration == Settings.shared.learningGeneration else { return }
+        if Settings.shared.publishLearning(corrections: engine.corrections, weights: engine.weightsTSV) {
+            seenLearningVersion = Settings.shared.learningVersion
+        }
+    }
+
     /// Settings are process-wide but every controller has its own engine, so
     /// a menu action taken in one controller must be re-applied to the others
     /// before they learn or save: drop learning that was erased elsewhere,
     /// and follow secret mode.
     private func syncSharedLearningState() {
+        // the engine in use while registering is not the one that learns
+        guard registration == nil else { return }
         if seenLearningGeneration != Settings.shared.learningGeneration {
             engine.resetLearning()
             seenLearningGeneration = Settings.shared.learningGeneration
+        }
+        // another controller learned something: take it over, between
+        // compositions (the one being typed keeps what it was judged with)
+        if seenLearningVersion != Settings.shared.learningVersion, engine.isEmpty {
+            let learned = Settings.shared.currentLearning()
+            engine.resetLearning()
+            engine.importCorrections(learned.corrections)
+            engine.importWeights(learned.weights)
+            seenLearningVersion = Settings.shared.learningVersion
         }
         engine.setLearningPaused(Settings.shared.secretMode)
     }
@@ -270,15 +395,12 @@ final class KswimeInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
+        endRegistration(surface: nil)
         syncSharedLearningState()
         commitIfNeeded()
         saveHistory()
         panel.hide()
-        // Nothing is learned in secret mode, so there is nothing new to save;
-        // skipping also keeps a stale engine from overwriting the files.
-        guard !Settings.shared.secretMode else { return }
-        Settings.shared.saveCorrections(engine.corrections)
-        Settings.shared.saveWeights(engine.weightsTSV)
+        publishLearning()
     }
 
     override func commitComposition(_ sender: Any!) {
@@ -324,6 +446,7 @@ final class KswimeInputController: IMKInputController {
             m.addItem(item("このアプリでは常に英数 (\(bundle))", #selector(menuDirectApp), checked: direct))
         }
         m.addItem(NSMenuItem.separator())
+        m.addItem(item("選択中の読みを単語登録 (F5)", #selector(menuRegisterWord)))
         m.addItem(item("ユーザー辞書を開く（読み⇥表記）", #selector(menuOpenUserDictionary)))
         m.addItem(item("設定フォルダを開く", #selector(menuOpenFolder)))
         m.addItem(item("Kswime エンジン \(Engine.version)", #selector(menuNoop)))
@@ -345,6 +468,10 @@ final class KswimeInputController: IMKInputController {
         var apps = Settings.shared.directApps
         if let i = apps.firstIndex(of: bundle) { apps.remove(at: i); mode = .auto } else { apps.append(bundle); commitIfNeeded(); mode = .direct }
         Settings.shared.directApps = apps
+    }
+    @objc private func menuRegisterWord() {
+        guard let client = client() else { return }
+        beginRegistration(client)
     }
     @objc private func menuOpenFolder() { NSWorkspace.shared.open(Settings.shared.directory) }
     @objc private func menuOpenUserDictionary() {
@@ -381,11 +508,28 @@ final class KswimeInputController: IMKInputController {
 
     // MARK: - Key handling
 
+    /// The key before this one committed a composition.  A Backspace or an
+    /// undo (Cmd+Z) now means the user does not stand by what was committed,
+    /// so the engine takes back what that composition taught it.
+    private var justCommitted = false
+
+    /// Esc was pressed once on a long composition: the next Esc clears it,
+    /// any other key carries on.  One slip of the finger must not cost a
+    /// whole sentence.
+    private var escArmed = false
+    /// Compositions up to this many keystrokes are cleared by one Esc (they
+    /// are quick to type again).
+    private static let escClearsAtOnce = 12
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event, event.type == .keyDown, let client = sender as? IMKTextInput else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let keyCode = event.keyCode
         syncSharedLearningState()
+        let afterCommit = justCommitted
+        justCommitted = false
+        let escWasArmed = escArmed
+        escArmed = false
 
         // JIS keys switch modes in every state.
         if keyCode == kVK_JIS_Eisu_ {
@@ -403,13 +547,45 @@ final class KswimeInputController: IMKInputController {
 
         // Command / Control shortcuts belong to the application.
         if flags.contains(.command) || flags.contains(.control) {
-            if !engine.isEmpty { commitIfNeeded() }
+            if composing {
+                commitIfNeeded()
+            } else if afterCommit, flags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" {
+                engine.undoLearning()
+                publishLearning()
+            }
             return false
+        }
+
+        // Registering a word, before any of its surface is typed: the reading
+        // can be shortened or the registration cancelled; nothing else of the
+        // editing keys has anything to act on, and none may reach the application.
+        if registration != nil, engine.isEmpty {
+            switch Int(keyCode) {
+            case kVK_Escape:
+                endRegistration(surface: nil)
+                render(client)
+                return true
+            case kVK_Delete:
+                trimRegistrationReading(client)
+                return true
+            case kVK_Return, kVK_ANSI_KeypadEnter, kVK_Tab, kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+                 kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10:
+                return true
+            default:
+                break
+            }
         }
 
         switch Int(keyCode) {
         case kVK_Return, kVK_ANSI_KeypadEnter:
             guard !engine.isEmpty else { return false }
+            if registration != nil {
+                // the surface is what the inner composition shows
+                let surface = engine.commit().trimmingCharacters(in: .whitespaces)
+                endRegistration(surface: surface.isEmpty ? nil : surface)
+                render(client)
+                return true
+            }
             commitIfNeeded()
             return true
         case kVK_Escape:
@@ -422,18 +598,54 @@ final class KswimeInputController: IMKInputController {
                 render(client)
                 return true
             }
+            if caret != nil {
+                // first Esc: the caret goes back to the end of the line
+                caret = nil
+                render(client)
+                return true
+            }
+            // a long composition asks once more before it goes
+            if engine.bufferLength > Self.escClearsAtOnce, !escWasArmed {
+                escArmed = true
+                render(client)
+                return true
+            }
+            // giving the composition up also takes back what it taught (F6 / F10,
+            // a moved boundary): only what the user commits is a lesson
+            engine.undoLearning()
             engine.clear()
+            caret = nil
             candidateMode = false
             focus = nil
             render(client)
             return true
         case kVK_Delete:
-            guard !engine.isEmpty else { return false }
+            guard !engine.isEmpty else {
+                // deleting what was just committed: that commit teaches nothing
+                if afterCommit {
+                    engine.undoLearning()
+                    publishLearning()
+                }
+                return false
+            }
             if candidateMode {
                 candidateMode = false
                 focus = nil
+            } else if let at = caret {
+                // the keystroke before the caret; at the front there is none
+                if at > 0 {
+                    engine.splice((at - 1)..<at, with: "")
+                    caret = engine.isEmpty ? nil : at - 1
+                }
             } else {
                 engine.backspace()
+            }
+            render(client)
+            return true
+        case kVK_ForwardDelete where caret != nil && !candidateMode:
+            if let at = caret {
+                engine.splice(at..<(at + 1), with: "")
+                if at >= engine.bufferLength { caret = nil }
             }
             render(client)
             return true
@@ -454,8 +666,11 @@ final class KswimeInputController: IMKInputController {
                 moveBunsetsu(forward: false, client)
             } else if flags.contains(.shift) {
                 moveBoundary(-1, client)
-            } else {
+            } else if candidateMode {
                 moveFocus(-1, client)
+            } else {
+                // still typing: the arrows move the caret, as in any text
+                moveCaret(-1, client)
             }
             return true
         case kVK_RightArrow where !engine.isEmpty:
@@ -463,9 +678,19 @@ final class KswimeInputController: IMKInputController {
                 moveBunsetsu(forward: true, client)
             } else if flags.contains(.shift) {
                 moveBoundary(1, client)
-            } else {
+            } else if candidateMode {
                 moveFocus(1, client)
+            } else {
+                moveCaret(1, client)
             }
+            return true
+        case kVK_Home where !engine.isEmpty && !candidateMode:
+            caret = 0
+            render(client)
+            return true
+        case kVK_End where !engine.isEmpty && !candidateMode:
+            caret = nil
+            render(client)
             return true
         case kVK_Home where !engine.isEmpty:
             beginEditing(client)
@@ -478,6 +703,11 @@ final class KswimeInputController: IMKInputController {
             focus = lastPieces.lastIndex(where: { $0.lang != .neutral })
             segFocus = focus.map { max(0, lastPieces[$0].segments.count - 1) } ?? 0
             render(client)
+            return true
+        case kVK_F5:
+            // register the focused word; while registering there is no word in a word
+            guard !engine.isEmpty else { return false }
+            if registration == nil { beginRegistration(client) }
             return true
         case kVK_F6:
             return selectHiragana(client)
@@ -496,13 +726,13 @@ final class KswimeInputController: IMKInputController {
         }
 
         guard let chars = event.characters, chars.count == 1, let scalar = chars.unicodeScalars.first else {
-            if !engine.isEmpty { commitIfNeeded() }
+            if composing { commitIfNeeded() }
             return false
         }
         // Dead keys, control characters and non-ASCII (Option-key symbols) go
         // straight to the application.
         guard scalar.value >= 0x20, scalar.value < 0x7f else {
-            if !engine.isEmpty { commitIfNeeded() }
+            if composing { commitIfNeeded() }
             return false
         }
 
@@ -541,14 +771,22 @@ final class KswimeInputController: IMKInputController {
             }
         }
 
-        if engine.isEmpty {
+        if engine.isEmpty, registration != nil {
+            // a word's surface stands alone: no text around it
+            engine.resetContext()
+        } else if engine.isEmpty {
             detectPostCommitEdit(client)
             let (before, after) = surroundingText(client)
             lastBefore = before
             engine.setContext(before: before)
             engine.setContext(after: after)
         }
-        engine.push(chars)
+        if let at = caret {
+            engine.splice(at..<at, with: chars)
+            caret = at + 1
+        } else {
+            engine.push(chars)
+        }
         render(client)
         return true
     }
@@ -556,21 +794,32 @@ final class KswimeInputController: IMKInputController {
     // MARK: - Rendering
 
     private func render(_ client: IMKTextInput) {
+        if let at = caret, at >= engine.bufferLength { caret = nil }
         // the engine fills a piece's bunsetsu candidates for the bunsetsu in focus
         if candidateMode, let i = focusedIndex, let run = runIndex(of: i), hasBunsetsuCandidates(i) {
             engine.setSegmentFocus(run: run, seg: currentSeg(i))
         }
         let pieces = engine.compose(final: candidateMode)
         lastPieces = pieces
+        let text = NSMutableAttributedString()
+        if let reg = registration {
+            // what is being registered stands before the surface being typed
+            var attrs = mark(forStyle: kTSMHiliteRawText, at: NSRange(location: 0, length: 0)) as? [NSAttributedString.Key: Any] ?? [:]
+            attrs[.foregroundColor] = NSColor.secondaryLabelColor
+            text.append(NSAttributedString(string: "［登録 \(reg.reading)］", attributes: attrs))
+        }
         if pieces.isEmpty {
-            client.setMarkedText(NSAttributedString(string: ""), selectionRange: NSRange(location: 0, length: 0), replacementRange: notFound)
+            client.setMarkedText(text, selectionRange: NSRange(location: text.length, length: 0), replacementRange: notFound)
             panel.hide()
             return
         }
-        let text = NSMutableAttributedString()
         let focused: Int? = candidateMode ? focusedIndex : nil
         let shown = focused ?? pieces.lastIndex(where: { $0.candidates.count > 1 })
         var focusedRange: NSRange?
+        // where the caret stands in the text shown: at the nearest end of a
+        // word or bunsetsu at or before it (inside a word being retyped the
+        // text has no place of its own for it)
+        var caretOffset: Int?
         for (i, p) in pieces.enumerated() {
             // confidence drives the underline: confident = thin, tentative or
             // undecided = raw (dotted) so the eye lands on what may be wrong;
@@ -584,6 +833,11 @@ final class KswimeInputController: IMKInputController {
             if p.confidence == 2 { attrs[.foregroundColor] = NSColor.secondaryLabelColor }
             let pieceStart = text.length
             text.append(NSAttributedString(string: p.text, attributes: attrs))
+            if let at = caret, !candidateMode, p.start <= at {
+                caretOffset = pieceStart
+                for s in p.segments where s.keyEnd <= at { caretOffset = pieceStart + s.utf16End }
+                if p.end <= at { caretOffset = text.length }
+            }
             if i == focused {
                 // Only the focused part is drawn selected: the whole piece, or,
                 // in a piece of several bunsetsu, the focused bunsetsu.
@@ -605,9 +859,15 @@ final class KswimeInputController: IMKInputController {
                 text.addAttributes(selected, range: range)
             }
         }
-        client.setMarkedText(text, selectionRange: focusedRange ?? NSRange(location: text.length, length: 0), replacementRange: notFound)
+        let selection = focusedRange ?? NSRange(location: caretOffset ?? text.length, length: 0)
+        client.setMarkedText(text, selectionRange: selection, replacementRange: notFound)
 
-        if let idx = shown, candidateMode || Settings.shared.liveCandidates, pieces[idx].candidates.count > 1 {
+        if escArmed {
+            var rect = NSRect.zero
+            client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            panel.show(candidates: [], selected: 0, caret: rect, level: NSWindow.Level(rawValue: Int(client.windowLevel()) + 1),
+                       title: "もう一度 Esc で入力をすべて消去（ほかのキーで続行）")
+        } else if let idx = shown, candidateMode || Settings.shared.liveCandidates, pieces[idx].candidates.count > 1 {
             var rect = NSRect.zero
             client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
             var title: String?
@@ -638,10 +898,16 @@ final class KswimeInputController: IMKInputController {
     private var notFound: NSRange { NSRange(location: NSNotFound, length: 0) }
 
     private func commitIfNeeded() {
+        // Anything that commits other than Return (a shortcut, a mode key,
+        // losing the focus) gives up a registration and commits the line it
+        // came from.
+        endRegistration(surface: nil)
         guard !engine.isEmpty, let client = client() else { return }
         let typed = engine.buffer
+        let changed = engine.userChanged
         let text = engine.commit()
-        Settings.shared.appendRecord(before: lastBefore, typed: typed, committed: text)
+        Settings.shared.appendRecord(before: lastBefore, typed: typed, committed: text, changed: changed)
+        caret = nil
         candidateMode = false
         focus = nil
         lastPieces = []
@@ -649,6 +915,8 @@ final class KswimeInputController: IMKInputController {
         client.insertText(text, replacementRange: notFound)
         panel.hide()
         noteCommit(text, client)
+        publishLearning()
+        justCommitted = true
         KswimeInputController.commitsSinceHistorySave += 1
         if KswimeInputController.commitsSinceHistorySave >= KswimeInputController.commitsPerHistorySave { saveHistory() }
     }

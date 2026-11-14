@@ -74,6 +74,32 @@ pub fn parse(text: &str) -> Vec<UserWord> {
         .collect()
 }
 
+/// The file text with `reading<TAB>surface` added as its last line (how the
+/// front-end registers a word on the spot).  The text is returned unchanged
+/// when the same pair is already there; `None` when the pair could not be a
+/// line of the file (an empty side, a reading that is not kana, a tab or a
+/// line break in the surface), so nothing unreadable is ever written.
+pub fn add(text: &str, reading: &str, surface: &str) -> Option<String> {
+    let surface = surface.trim();
+    if surface.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) || surface.starts_with('#') {
+        return None;
+    }
+    let line = format!("{}\t{}", reading.trim(), surface);
+    let word = parse(&line).pop()?;
+    if parse(text).iter().any(|w| w.reading == word.reading && w.surface == word.surface) {
+        return Some(text.to_string());
+    }
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&word.reading);
+    out.push('\t');
+    out.push_str(&word.surface);
+    out.push('\n');
+    Some(out)
+}
+
 fn to_hiragana(c: char) -> char {
     match c {
         'ァ'..='ヶ' => char::from_u32(c as u32 - 0x60).unwrap_or(c),

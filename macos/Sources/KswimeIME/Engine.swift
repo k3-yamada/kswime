@@ -73,6 +73,13 @@ final class Engine {
     @discardableResult
     func backspace() -> Bool { ksw_backspace(handle) != 0 }
 
+    /// Replace keystrokes `range` with `text`: typing or deleting at a caret
+    /// inside the composition.
+    @discardableResult
+    func splice(_ range: Range<Int>, with text: String) -> Bool {
+        ksw_splice(handle, Int32(range.lowerBound), Int32(range.upperBound), text) != 0
+    }
+
     func clear() { ksw_clear(handle) }
 
     // MARK: composition
@@ -178,7 +185,22 @@ final class Engine {
     /// Forget the shared history; once per erase, not once per engine.
     func clearHistory() { ksw_clear_history(handle) }
     func setUserDictionary(_ text: String) { ksw_set_user_dictionary(handle, text) }
+
+    /// The reading of bunsetsu `seg` of the `piece`-th piece of the last
+    /// `compose` (of the whole piece when it has no bunsetsu).
+    func segmentKana(piece: Int, seg: Int) -> String { String(cString: ksw_piece_segment_kana(handle, Int32(piece), Int32(seg))) }
+
+    /// `text` (the user dictionary file) with one word added; nil when the
+    /// pair cannot be a line of the file.
+    func userDictionary(_ text: String, adding reading: String, surface: String) -> String? {
+        let added = String(cString: ksw_user_dictionary_add(handle, text, reading, surface))
+        return added.isEmpty ? nil : added
+    }
     func resetLearning() { ksw_reset_learning(handle) }
+    /// Take back what was learned since the current composition began; true
+    /// when there was something to take back.
+    @discardableResult
+    func undoLearning() -> Bool { ksw_undo_learning(handle) != 0 }
     func setLearningPaused(_ paused: Bool) { ksw_set_learning_paused(handle, paused ? 1 : 0) }
     var explanation: String { String(cString: ksw_explain(handle)) }
 
@@ -186,6 +208,11 @@ final class Engine {
     func importCorrections(_ text: String) { ksw_import_corrections(handle, text) }
 
     // MARK: commit
+
+    /// Whether the user changed what was first shown for this composition
+    /// (chose a candidate, forced a language, moved a boundary); ask before
+    /// `commit`.
+    var userChanged: Bool { ksw_user_changed(handle) != 0 }
 
     func commit() -> String { String(cString: ksw_commit(handle)) }
 }

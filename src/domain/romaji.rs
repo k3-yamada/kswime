@@ -30,6 +30,9 @@ pub struct KanaPoint {
     pub kana: Vec<char>,
 }
 
+/// How many `nn` of one run are read both ways (each doubles the readings).
+const NN_FORKS: u8 = 2;
+
 impl RomajiTable {
     pub fn from_tsv(text: &str) -> Self {
         let mut t = RomajiTable::default();
@@ -63,26 +66,53 @@ impl RomajiTable {
     /// any romaji sequence.
     pub fn parse_points(&self, raw: &[u8], max_len: usize) -> Vec<KanaPoint> {
         let mut points = Vec::new();
-        let mut kana: Vec<char> = Vec::new();
-        let mut pending = String::new();
         let limit = raw.len().min(max_len);
-        let mut i = 0;
+        self.parse_from(raw, limit, 0, Vec::new(), String::new(), NN_FORKS, &mut points);
+        // both readings of an `nn` reach the same ends: keep the points in
+        // order of their end, the first reading's after the second's, so the
+        // last point of an end is the reading this table has always given
+        points.sort_by_key(|p| p.end);
+        points.dedup();
+        points
+    }
+
+    /// Every reading of a whole run (see `convert_exact`): more than one only
+    /// where `nn` stands before a vowel or `y`.
+    pub fn convert_all(&self, raw: &str) -> Vec<String> {
+        let b = raw.as_bytes();
+        let mut all: Vec<String> =
+            self.parse_points(b, b.len()).into_iter().filter(|p| p.end == b.len()).map(|p| p.kana.into_iter().collect()).collect();
+        all.dedup();
+        all
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_from(&self, raw: &[u8], limit: usize, start: usize, mut kana: Vec<char>, mut pending: String, forks: u8, points: &mut Vec<KanaPoint>) {
+        let mut forks = forks;
+        let mut i = start;
         while i < limit {
             let c = raw[i] as char;
             let mut cand = pending.clone();
             cand.push(c);
             let next = raw.get(i + 1).map(|b| *b as char);
 
-            // MS-IME style "nn": ん, and if a vowel / y follows, keep an "n"
-            // pending so that "konnichiha" → こんにちは.  "nn" + consonant → ん.
+            // "nn" is ん.  Before a vowel or y the keys go on in two ways, and
+            // only the dictionary can tell which was meant:
+            //   * one "n" stays pending, so "konnichiha" → こんにちは
+            //   * nothing stays pending (the IME convention), so "genninn" → げんいん
+            // Both are reported; the first is the reading of an unknown word.
             if cand == "nn" {
                 kana.push('ん');
                 pending.clear();
+                i += 1;
+                self.push_point(points, i, &kana, &pending);
                 if matches!(next, Some('a' | 'i' | 'u' | 'e' | 'o' | 'y')) {
+                    if forks > 0 {
+                        forks -= 1;
+                        self.parse_from(raw, limit, i, kana.clone(), String::new(), forks, points);
+                    }
                     pending.push('n');
                 }
-                i += 1;
-                self.push_point(&mut points, i, &kana, &pending);
                 continue;
             }
 
@@ -102,13 +132,25 @@ impl RomajiTable {
                 } else {
                     kana.extend(e.output.iter());
                     pending = e.pending.clone();
-                    self.push_point(&mut points, i + 1, &kana, &pending);
+                    self.push_point(points, i + 1, &kana, &pending);
                 }
                 i += 1;
                 continue;
             }
 
             if self.has_prefix(&cand) {
+                // The first of a doubled consonant is っ, and a word may end
+                // there: なっ|たり, 行っ|た.  Without this end point a lattice
+                // over the keys cannot split between っ and what follows, and
+                // "ninattarisuru" has no reading as に・なっ・たり・する.
+                // Only after a kana: a っ with nothing before it is no word's
+                // end, and "kk", "www" or "hhmm" would read as っk, っっw, っhっm.
+                let after_kana = kana.last().is_some_and(|k| *k != 'っ');
+                if after_kana && cand.len() == 1 && c != 'n' && c.is_ascii_alphabetic() && !matches!(c, 'a' | 'i' | 'u' | 'e' | 'o') && next == Some(c) {
+                    let mut k = kana.clone();
+                    k.push('っ');
+                    points.push(KanaPoint { end: i + 1, kana: k });
+                }
                 pending = cand;
                 i += 1;
                 continue;
@@ -126,9 +168,6 @@ impl RomajiTable {
             }
             break;
         }
-        // trailing pending "n" → ん was already reported when it was pushed
-        points.dedup();
-        points
     }
 
     fn push_point(&self, points: &mut Vec<KanaPoint>, end: usize, kana: &[char], pending: &str) {
@@ -173,6 +212,21 @@ mod tests {
         assert_eq!(t.convert_exact("strong"), None);
         assert_eq!(t.convert_exact("github"), None);
         assert_eq!(t.convert_exact("sushi").as_deref(), Some("すし"));
+    }
+
+    #[test]
+    fn nn_before_a_vowel_reads_both_ways() {
+        let t = table();
+        // the reading given so far stays the one `convert_exact` returns
+        assert_eq!(t.convert_exact("genninn").as_deref(), Some("げんにん"));
+        assert_eq!(t.convert_all("genninn"), ["げんいん", "げんにん"]);
+        assert_eq!(t.convert_all("konnichiha"), ["こんいちは", "こんにちは"]);
+        assert_eq!(t.convert_all("hanni"), ["はんい", "はんに"]);
+        // nothing to choose where no vowel follows, or with a single n
+        assert_eq!(t.convert_all("kanji"), ["かんじ"]);
+        assert_eq!(t.convert_all("honnda"), ["ほんだ"]);
+        assert_eq!(t.convert_all("kinen"), ["きねん"]);
+        assert!(t.convert_all("github").is_empty());
     }
 
     #[test]

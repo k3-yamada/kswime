@@ -63,7 +63,7 @@ features! {
     EN_SPACE_RUN1    = 19, Indicator, 0.0, "English after a space when one English word precedes";
     EN_SPACE_RUN2    = 20, Indicator, 0.0, "English after a space inside an English sentence";
     JA_AFTER_SPACE   = 21, Indicator, 0.0, "Japanese token after a space";
-    UPPER_IN_JA      = 22, Indicator, 0.0, "per upper-case keystroke inside a Japanese run";
+    UPPER_IN_JA      = 22, Indicator, 3000.0, "per upper-case keystroke inside a Japanese run";
     CAPITAL_EN       = 23, Indicator, 0.0, "English word starting with a capital (negative = reward)";
     UPPER_INSIDE_EN  = 24, Indicator, 0.0, "per capital after the first inside a mixed-case English word";
     RARE_LETTER      = 25, Indicator, 0.0, "per l/v/x/q keystroke inside a Japanese run";
@@ -76,6 +76,8 @@ features! {
     AFTER_EN         = 32, Indicator, 0.0, "last token is Japanese while the text after the caret starts with English";
     AFTER_JA         = 33, Indicator, 0.0, "last token is English while the text after the caret starts with Japanese";
     MORA_VIOLATION   = 34, Indicator, 0.0, "per consonant cluster an English token has that Japanese phonotactics forbid (negative favours English)";
+    // ---- structural, added later (kept at the end so saved weights keep their names) ----
+    JA_LOOSE_N       = 35, Indicator, 1000.0, "Japanese word ending in a single n read as ん right before a vowel or y (those keys normally spell a な-row kana)";
 }
 
 /// Lowest value weight `i` may take, whether learned or loaded from a file.
@@ -89,6 +91,7 @@ pub fn lower_bound(i: usize) -> f32 {
     match i {
         feat::EN_BIAS => f32::NEG_INFINITY,
         feat::EN_OOV..=feat::PENDING_AFTER_EN => 0.0,
+        feat::JA_LOOSE_N => 0.0,
         _ => f32::NEG_INFINITY,
     }
 }
