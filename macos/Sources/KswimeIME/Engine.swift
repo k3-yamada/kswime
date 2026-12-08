@@ -136,6 +136,13 @@ final class Engine {
         ksw_select_segment_candidate(handle, Int32(run), Int32(seg), Int32(index)) != 0
     }
 
+    /// `text` with its LaTeX written as Unicode symbols, or nil when nothing
+    /// in it is LaTeX.
+    func latexUnicode(_ text: String) -> String? {
+        let s = String(cString: ksw_latex_unicode(handle, text))
+        return s.isEmpty ? nil : s
+    }
+
     var rendered: String { String(cString: ksw_rendered(handle)) }
 
     func probabilityEnglish(at keystroke: Int) -> Double { ksw_p_en(handle, Int32(keystroke)) }

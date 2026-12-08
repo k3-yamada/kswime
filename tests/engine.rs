@@ -1802,3 +1802,73 @@ fn the_engine_tells_a_line_the_user_changed_from_one_accepted_as_shown() {
     e.force_language(0, 4, Lang::En);
     assert!(e.user_changed());
 }
+
+#[test]
+fn latex_commands_stay_and_the_words_around_them_convert() {
+    // a command typed with no space before the words after it
+    assert_eq!(convert(r"kokode\alphawoteigisuru"), r"ここで\alphaを定義する");
+    assert_eq!(convert(r"\alphahateisuudearu"), r"\alphaは定数である");
+    // the argument of a prose command is prose
+    assert_eq!(convert(r"\section{hajimeni}"), r"\section{はじめに}");
+    assert_eq!(convert(r"\textbf{juuyou}"), r"\textbf{重要}");
+    assert_eq!(convert(r"\section{Introduction}"), r"\section{Introduction}");
+    // mathematics and names are not
+    assert_eq!(convert(r"denryuuha$I=\frac{V}{R}$demotomeru"), r"電流は$I=\frac{V}{R}$で求める");
+    assert_eq!(convert(r"\cite{knuth1984}wosansyou"), r"\cite{knuth1984}を参照");
+    assert_eq!(convert(r"\frac{a}{b}tonaru"), r"\frac{a}{b}となる");
+    for s in [r"\sum_{i=1}^{n}x_i", r"\vec{F}=ma", r"P=VI\cos\theta", r"\label{eq:energy}", r"\begin{equation}", r"f=\frac{1}{2\pi\sqrt{LC}}", r"C:\Users\memo"] {
+        assert_eq!(convert(s), s);
+    }
+    // `\$` is a dollar sign, not the start of mathematics
+    assert_eq!(convert(r"denryuuha\$I=\frac{V}{R}$demotomeru"), r"電流は\$I=\frac{V}{R}$で求める");
+    assert_eq!(convert(r"\%demotomeru"), r"\%で求める");
+    // a command that is also a loanword is the command after a backslash
+    assert_eq!(convert(r"kokode$\omega$ha"), r"ここで$\omega$は");
+    // while the command is still being typed nothing is lost
+    for n in 1..=r"kokode\alphawoteigisuru".len() {
+        let typed = &r"kokode\alphawoteigisuru"[..n];
+        let mut e = Engine::new(model());
+        e.push_str(typed);
+        let p = e.compose(false);
+        assert!(!e.render(&p).is_empty(), "{typed}");
+    }
+    // a language forced on the line leaves the command as typed
+    let mut e = Engine::new(model());
+    e.push_str(r"kokode\omega ha");
+    e.force_language(6, 12, Lang::Ja);
+    let p = e.compose(true);
+    assert!(e.render(&p).contains(r"\omega"), "{}", e.render(&p));
+    e.toggle_last_language();
+    let p = e.compose(true);
+    assert!(e.render(&p).contains(r"\omega"), "{}", e.render(&p));
+}
+
+#[test]
+fn a_verb_is_not_pushed_out_by_the_auxiliaries_of_its_reading() {
+    // あげ has four entries of cost 0 (auxiliary, suffix) before the verb 上げ
+    assert_eq!(convert("nedanwoagete"), "値段を上げて");
+    assert_eq!(convert("ondowoagete"), "温度を上げて");
+    assert_eq!(convert("ondowoagetehosii"), "温度を上げてほしい");
+    assert_eq!(convert("main"), "main");
+}
+
+#[test]
+fn a_capital_letter_alone_is_a_name_after_a_particle() {
+    assert_eq!(convert("konozunoX"), "この図のX");
+    assert_eq!(convert("XnoY"), "XのY");
+    assert_eq!(convert("zuniX"), "図にX");
+    assert_eq!(convert("konoX"), "このX");
+    assert_eq!(convert("puranB"), "プランB");
+}
+
+#[test]
+fn an_english_word_is_not_read_as_another_word_in_katakana() {
+    // main is not マイン (mine) because a particle follows
+    assert_eq!(convert("main"), "main");
+    assert_eq!(convert("mainno"), "mainの");
+    assert_eq!(convert("mainha"), "mainは");
+    // words typed in romaji for their katakana stay katakana
+    for (typed, kana) in [("pan", "パン"), ("pin", "ピン"), ("pen", "ペン"), ("panwotaberu", "パンを食べる"), ("hosuto", "ホスト")] {
+        assert_eq!(convert(typed), kana);
+    }
+}

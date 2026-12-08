@@ -70,7 +70,7 @@ features! {
     RARE_DIGRAPH     = 26, Indicator, 0.0, "th/dh inside a Japanese run";
     RARE_KANA        = 27, Indicator, 0.0, "per ぢ/づ/ゔ in a Japanese run";
     JA_BAD_START     = 28, Indicator, 0.0, "Japanese run starting with ん/っ/small kana where no Japanese precedes";
-    LOANWORD         = 29, Indicator, 0.0, "katakana-only Japanese entry whose keystrokes also spell an English word";
+    LOANWORD         = 29, Indicator, 1000.0, "katakana-only Japanese entry whose keystrokes also spell an English word";
     FUNC_AT_BOS      = 30, Indicator, 0.0, "Japanese function word with nothing before it";
     CAP_RUN_CONTENT  = 31, Indicator, 0.0, "Japanese content word glued to a Capitalised English token";
     AFTER_EN         = 32, Indicator, 0.0, "last token is Japanese while the text after the caret starts with English";

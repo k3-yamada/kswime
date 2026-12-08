@@ -121,7 +121,11 @@ fn main() {
 
     // ---- Japanese lexicon ----------------------------------------------
     // key (reading) → entries; dedupe on (surface, lid, rid) keeping min cost
-    let mut by_reading: HashMap<String, HashMap<(String, u16, u16), i32>> = HashMap::new();
+    // The value keeps the row the entry first appeared in: entries of equal
+    // cost stay in the order of the source files.  (Left to the order of a
+    // hash map, every build kept and ranked them differently, and what the
+    // judge read from the first few entries of a reading changed with it.)
+    let mut by_reading: HashMap<String, HashMap<(String, u16, u16), (i32, usize)>> = HashMap::new();
     let mut n_in = 0usize;
     for i in 0..10 {
         let text = read(raw, &format!("mozc_dict0{i}.txt"));
@@ -141,16 +145,19 @@ fn main() {
             }
             let e = by_reading.entry(reading.to_string()).or_default();
             let key = (surface.to_string(), lid.parse().unwrap(), rid.parse().unwrap());
-            let c = e.entry(key).or_insert(i32::MAX);
-            if cost < *c {
-                *c = cost;
+            let c = e.entry(key).or_insert((i32::MAX, n_in));
+            if cost < c.0 {
+                c.0 = cost;
             }
         }
     }
     let mut ja: Vec<JaEntry> = Vec::new();
+    let mut by_reading: Vec<(String, HashMap<(String, u16, u16), (i32, usize)>)> = by_reading.into_iter().collect();
+    by_reading.sort_by(|a, b| a.0.cmp(&b.0));
     for (reading, entries) in by_reading {
-        let mut v: Vec<((String, u16, u16), i32)> = entries.into_iter().collect();
-        v.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut v: Vec<((String, u16, u16), (i32, usize))> = entries.into_iter().collect();
+        v.sort_by_key(|e| e.1);
+        let v: Vec<((String, u16, u16), i32)> = v.into_iter().map(|(k, (cost, _))| (k, cost)).collect();
         // Keep: the cheapest `max_surfaces` distinct surfaces, plus the
         // cheapest entry of every distinct left POS id (so conjugated verb
         // forms such as 書い/住ん survive among the many noun homophones), and

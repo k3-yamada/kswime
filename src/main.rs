@@ -20,6 +20,11 @@ fn main() {
         "stream" => cli::stream(&model, &cli::parse_opts(&args[1..])),
         "eval" => cli::eval(&model, &cli::parse_opts(&args[1..])),
         "replay" => cli::replay(&model, &cli::parse_opts(&args[1..])),
+        "latex" => match kswime::domain::latex::to_unicode(&args[1..].join(" ")) {
+            Some(s) => println!("{s}"),
+            None => println!("{}", args[1..].join(" ")),
+        },
+        "rhythm" => cli::rhythm(&model, &cli::parse_opts(&args[1..])),
         "predict-eval" => cli::predict_eval(&model, &cli::parse_opts(&args[1..])),
         "weights" => cli::weights(&model, &cli::parse_opts(&args[1..])),
         "bench" => cli::bench(&model, &cli::parse_opts(&args[1..]), load_ms),

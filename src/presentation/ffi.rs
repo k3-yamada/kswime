@@ -604,6 +604,15 @@ pub unsafe extern "C" fn ksw_import_corrections(e: *mut KswEngine, text: *const 
     e.session.load_corrections(&store);
 }
 
+/// `text` with its LaTeX written as Unicode symbols (`\alpha` as α, `x^2` as
+/// x²), or an empty string when nothing in it is LaTeX.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ksw_latex_unicode(e: *mut KswEngine, text: *const c_char) -> *const c_char {
+    let e = unsafe { &mut *e };
+    let out = crate::domain::latex::to_unicode(unsafe { cstr(text) }).unwrap_or_default();
+    e.keep(out)
+}
+
 /// Library version string.
 #[unsafe(no_mangle)]
 pub extern "C" fn ksw_version() -> *const c_char {

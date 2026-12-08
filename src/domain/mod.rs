@@ -2,6 +2,7 @@
 //! format, file, OS or UI.  Nothing in here performs I/O.
 
 pub mod composition;
+pub mod latex;
 pub mod ports;
 pub mod romaji;
 pub mod transliterate;

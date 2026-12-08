@@ -150,6 +150,14 @@ impl Emit<'_> {
     }
 }
 
+/// Lexicon cost given to a capital letter standing alone.
+const LONE_CAPITAL_COST: i32 = 2000;
+
+/// Parts of speech kept for one reading, the cheapest first.  With four, the
+/// auxiliaries and suffixes of cost 0 (the あげ of してあげる) took every place
+/// of あげ and the verb itself was left out: 値段をagete became 値段をage手.
+const JA_READINGS_PER_KANA: usize = 5;
+
 pub struct Lattice<'a> {
     kb: &'a dyn Knowledge,
     w: &'a Weights,
@@ -165,6 +173,9 @@ pub struct Lattice<'a> {
     allow_pending: bool,
     /// language of the first character after the caret (host-provided)
     after_lang: Option<Lang>,
+    /// LaTeX kept as typed: `[start, end)` ranges no other reading may cross
+    /// (`\omega` is not オメガ after a backslash)
+    kept: Vec<(usize, usize)>,
 }
 
 impl<'a> Lattice<'a> {
@@ -193,6 +204,7 @@ impl<'a> Lattice<'a> {
             ctx,
             allow_pending,
             after_lang,
+            kept: Vec::new(),
         };
         lat.add_identifier_arcs();
         for i in 0..n {
@@ -238,6 +250,9 @@ impl<'a> Lattice<'a> {
     }
 
     fn push(&mut self, arc: Arc) {
+        if !arc.identifier && self.kept.iter().any(|(a, b)| arc.start < *b && arc.end > *a) {
+            return;
+        }
         let idx = self.arcs.len();
         self.by_start[arc.start].push(idx);
         self.arc_costs.push(self.w.dot(&arc.features));
@@ -263,6 +278,35 @@ impl<'a> Lattice<'a> {
                 j += 1;
             }
             let tok = &self.input[i..j];
+            // LaTeX in the token: its commands and mathematics are kept as
+            // typed, each as its own token, and the words between them
+            // (`kokode\alphawoteigisuru`, `\section{hajimeni}`) are judged
+            // like any others
+            let table = self.kb.romaji();
+            let romaji_like = |run: &str| ["", "a", "i", "u", "e", "o"].iter().any(|v| table.convert_exact(&format!("{run}{v}")).is_some());
+            let latex: Option<Vec<(usize, usize, String)>> = crate::domain::latex::verbatim_spans(tok, &romaji_like)
+                .map(|spans| spans.into_iter().map(|(a, b)| (a, b, tok[a..b].iter().collect())).collect());
+            if let Some(spans) = latex {
+                for (a, b, text) in spans {
+                    self.kept.push((i + a, i + b));
+                    self.push(Arc {
+                        start: i + a,
+                        end: i + b,
+                        lang: Lang::En,
+                        lid: self.kb.pos().noun_proper,
+                        rid: self.kb.pos().noun_proper,
+                        features: Vec::new(),
+                        text,
+                        oov: false,
+                        bad_start: false,
+                        cap: false,
+                        pending: false,
+                        identifier: true,
+                    });
+                }
+                i = j;
+                continue;
+            }
             let has_punct = tok.iter().any(|c| matches!(c, '@' | '_' | '/' | ':' | '\\' | '+'));
             let domain = tok.windows(3).enumerate().any(|(k, w)| {
                 w[1] == '.'
@@ -421,7 +465,7 @@ impl<'a> Lattice<'a> {
             if !entries.is_empty() {
                 let mut seen: Vec<(u16, u16)> = Vec::new();
                 for e in entries {
-                    if seen.len() >= 4 {
+                    if seen.len() >= JA_READINGS_PER_KANA {
                         break;
                     }
                     if seen.contains(&(e.lid, e.rid)) {
@@ -523,9 +567,16 @@ impl<'a> Lattice<'a> {
                 common.push((feat::MORA_VIOLATION as u8, mv as f32));
             }
             let text: String = self.input[i..end].iter().collect();
-            if let Some(word) = self.kb.word(&raw_lower) {
+            // One capital letter is a name as it stands (X, Y, the N of
+            // "N個"), whichever letter it is: the lexicon has A and I as words
+            // and prices the others as misspellings, so 著者のX lost to
+            // 著者ん + oX.  All of them cost what a common word costs.
+            let lone_capital = len == 1 && first_upper;
+            let known = self.kb.word(&raw_lower).map(|w| w.cost).or(lone_capital.then_some(LONE_CAPITAL_COST));
+            if let Some(cost) = known {
+                let cost = if lone_capital { cost.min(LONE_CAPITAL_COST) } else { cost };
                 let mut f = common.clone();
-                f.push((feat::EN_WORD as u8, word.cost as f32));
+                f.push((feat::EN_WORD as u8, cost as f32));
                 if len == 1 && !first_upper {
                     f.push((feat::EN_SINGLE_LETTER as u8, 1.0));
                 }

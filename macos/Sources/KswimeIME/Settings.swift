@@ -38,6 +38,13 @@ final class Settings {
         set { dict["liveCandidates"] = newValue; save() }
     }
 
+    /// Show LaTeX being typed as Unicode symbols, and commit it so with
+    /// Option+Return.
+    var latexSymbols: Bool {
+        get { dict["latexSymbols"] as? Bool ?? true }
+        set { dict["latexSymbols"] = newValue; save() }
+    }
+
     private init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         directory = base.appendingPathComponent("Kswime", isDirectory: true)
@@ -142,12 +149,17 @@ final class Settings {
         set { dict["secretMode"] = newValue; save() }
     }
 
-    func appendRecord(before: String, typed: String, committed: String, changed: Bool) {
+    func appendRecord(before: String, typed: String, committed: String, changed: Bool, gaps: String) {
         guard recordTyping, !secretMode, !typed.isEmpty else { return }
         // the fourth column tells a line the user put right ("chosen") from
         // one accepted as first shown ("shown"), which may hold a mistake
-        // nobody noticed
-        let line = "\(before.replacingOccurrences(of: "\t", with: " "))\t\(typed)\t\(committed)\t\(changed ? "chosen" : "shown")\n"
+        // nobody noticed; the fifth holds the gaps between the keystrokes in
+        // milliseconds (empty when they were not all timed)
+        // one record is one line: a line break in the text before the caret
+        // (any document of more than one line) or in the committed text
+        // would cut the record in two
+        let flat = { (s: String) in s.replacingOccurrences(of: "\t", with: " ").replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ") }
+        let line = "\(flat(before))\t\(typed)\t\(flat(committed))\t\(changed ? "chosen" : "shown")\t\(gaps)\n"
         if let h = try? FileHandle(forWritingTo: recordURL) {
             h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
         } else {
@@ -199,6 +211,30 @@ final class Settings {
         saveCorrections(corrections)
         saveWeights(weights)
         return true
+    }
+
+    /// The words whose language the user corrected (F6 / F10, the toggle),
+    /// with the language they were taught as.
+    func learnedCorrections() -> [(token: String, japanese: Bool)] {
+        currentLearning().corrections.split(separator: "\n").compactMap { line in
+            let cols = line.split(separator: "\t")
+            guard cols.count == 2, let bias = Int(cols[1]), bias != 0 else { return nil }
+            return (String(cols[0]), bias > 0)
+        }
+    }
+
+    /// Forget one of them: the shared copy and the file lose its line, and
+    /// every controller loads the copy again before it goes on.  The weights
+    /// the correction moved stay as they are (they hold all the learning at
+    /// once and cannot give one correction back).
+    func forgetCorrection(_ token: String) {
+        let now = currentLearning()
+        let kept = now.corrections.split(separator: "\n").filter { $0.split(separator: "\t").first.map(String.init) != token }
+        let text = kept.map { $0 + "\n" }.joined()
+        guard text != now.corrections else { return }
+        sharedLearning = (text, now.weights)
+        learningVersion += 1
+        saveCorrections(text)
     }
 
     /// Bumped on every erase.  Each input controller owns its own engine, so

@@ -37,6 +37,35 @@ final class KswimeInputController: IMKInputController {
     /// many bunsetsu a piece has.
     private var segFocus = 0
 
+    /// When each keystroke of the composition was typed (the event clock, in
+    /// seconds), in buffer order.  The typing log keeps the gaps between
+    /// them: romaji is typed consonant-vowel by consonant-vowel and an English
+    /// word is not, and whether that rhythm tells the two apart is measured
+    /// from the log (`kswime rhythm`).  Empty when it fell out of step with
+    /// the buffer; the line is then logged without gaps.
+    private var keyTimes: [TimeInterval] = []
+    private var eventTime: TimeInterval = 0
+
+    private func stampKeys(at index: Int, count: Int) {
+        guard index == min(index, keyTimes.count), index >= 0 else { keyTimes = []; return }
+        keyTimes.insert(contentsOf: Array(repeating: eventTime, count: count), at: index)
+    }
+
+    private func dropKey(at index: Int) {
+        if index >= 0, index < keyTimes.count { keyTimes.remove(at: index) }
+    }
+
+    /// The gaps between the keystrokes in milliseconds ("0,112,187,…"), or ""
+    /// when the times do not cover the `count` keystrokes typed.
+    private func keyGaps(count: Int) -> String {
+        guard count > 0, keyTimes.count == count else { return "" }
+        var gaps = ["0"]
+        for i in 1..<count {
+            gaps.append(String(Int(max(0, min(9999, ((keyTimes[i] - keyTimes[i - 1]) * 1000).rounded())))))
+        }
+        return gaps.joined(separator: ",")
+    }
+
     /// Where typing and Backspace act while the composition is still being
     /// typed (before Space): a keystroke position inside it, or nil for its
     /// end.  Left / Right move it from word to word, so a slip in the middle
@@ -225,6 +254,7 @@ final class KswimeInputController: IMKInputController {
         inner.setLearningPaused(true)
         registration = Registration(outer: engine, reading: reading)
         engine = inner
+        keyTimes = []
         caret = nil
         candidateMode = false
         focus = nil
@@ -238,6 +268,7 @@ final class KswimeInputController: IMKInputController {
         guard let reg = registration else { return }
         registration = nil
         engine = reg.outer
+        keyTimes = []
         caret = nil
         candidateMode = false
         focus = nil
@@ -435,11 +466,30 @@ final class KswimeInputController: IMKInputController {
         m.addItem(item("判定: 日本語寄り", #selector(menuStrength(_:)), checked: s == 2, tag: 2))
         m.addItem(NSMenuItem.separator())
         m.addItem(item("候補を入力中も表示", #selector(menuLiveCandidates), checked: Settings.shared.liveCandidates))
+        m.addItem(item("LaTeX を記号で表示", #selector(menuLatexSymbols), checked: Settings.shared.latexSymbols))
         m.addItem(item("推測変換（長い語を候補に足す）", #selector(menuPredictive), checked: Settings.shared.predictive))
         m.addItem(item("なぜこの判定か (Ctrl+E 相当)", #selector(menuExplain)))
         m.addItem(NSMenuItem.separator())
         m.addItem(item("シークレットモード（学習・記録を一時停止）", #selector(menuSecret), checked: Settings.shared.secretMode))
         m.addItem(item("打鍵を記録する（ローカル、replay 用）", #selector(menuRecord), checked: Settings.shared.recordTyping))
+        // what F6 / F10 taught, one item a word: choosing one forgets it (a
+        // key pressed by mistake must be easy to take back later)
+        let learned = Settings.shared.learnedCorrections()
+        let forget = NSMenuItem(title: "覚えた日本語／英語の直し（\(learned.count) 語）", action: nil, keyEquivalent: "")
+        let list = NSMenu(title: forget.title)
+        if learned.isEmpty {
+            list.addItem(NSMenuItem(title: "まだありません", action: nil, keyEquivalent: ""))
+        } else {
+            list.addItem(NSMenuItem(title: "選んだ語の直しを忘れる", action: nil, keyEquivalent: ""))
+            list.addItem(NSMenuItem.separator())
+            for c in learned {
+                let i = item("\(c.token) → \(c.japanese ? "日本語" : "英語")", #selector(menuForgetCorrection(_:)))
+                i.representedObject = c.token
+                list.addItem(i)
+            }
+        }
+        forget.submenu = list
+        m.addItem(forget)
         m.addItem(item("学習をすべて消去", #selector(menuErase)))
         if let bundle = client()?.bundleIdentifier() {
             let direct = Settings.shared.directApps.contains(bundle)
@@ -459,6 +509,7 @@ final class KswimeInputController: IMKInputController {
         engine.setStrength(Settings.shared.strength)
     }
     @objc private func menuLiveCandidates() { Settings.shared.liveCandidates.toggle() }
+    @objc private func menuLatexSymbols() { Settings.shared.latexSymbols.toggle() }
     @objc private func menuPredictive() {
         Settings.shared.predictive.toggle()
         applyPrediction()
@@ -488,6 +539,15 @@ final class KswimeInputController: IMKInputController {
     @objc private func menuSecret() {
         Settings.shared.secretMode.toggle()
         engine.setLearningPaused(Settings.shared.secretMode)
+    }
+    @objc private func menuForgetCorrection(_ sender: NSMenuItem) {
+        guard let token = sender.representedObject as? String else { return }
+        // what is being typed is committed first: this engine's learning is
+        // published, and it is free to load the shared copy again
+        commitIfNeeded()
+        publishLearning()
+        Settings.shared.forgetCorrection(token)
+        syncSharedLearningState()
     }
     @objc private func menuErase() {
         Settings.shared.eraseLearning()
@@ -525,6 +585,7 @@ final class KswimeInputController: IMKInputController {
         guard let event = event, event.type == .keyDown, let client = sender as? IMKTextInput else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let keyCode = event.keyCode
+        eventTime = event.timestamp
         syncSharedLearningState()
         let afterCommit = justCommitted
         justCommitted = false
@@ -586,7 +647,8 @@ final class KswimeInputController: IMKInputController {
                 render(client)
                 return true
             }
-            commitIfNeeded()
+            // Option+Return commits LaTeX as the symbols the hint shows
+            commitIfNeeded(asSymbols: flags.contains(.option) && Settings.shared.latexSymbols)
             return true
         case kVK_Escape:
             guard !engine.isEmpty else { return false }
@@ -614,6 +676,7 @@ final class KswimeInputController: IMKInputController {
             // a moved boundary): only what the user commits is a lesson
             engine.undoLearning()
             engine.clear()
+            keyTimes = []
             caret = nil
             candidateMode = false
             focus = nil
@@ -635,16 +698,18 @@ final class KswimeInputController: IMKInputController {
                 // the keystroke before the caret; at the front there is none
                 if at > 0 {
                     engine.splice((at - 1)..<at, with: "")
+                    dropKey(at: at - 1)
                     caret = engine.isEmpty ? nil : at - 1
                 }
             } else {
-                engine.backspace()
+                if engine.backspace(), !keyTimes.isEmpty { keyTimes.removeLast() }
             }
             render(client)
             return true
         case kVK_ForwardDelete where caret != nil && !candidateMode:
             if let at = caret {
                 engine.splice(at..<(at + 1), with: "")
+                dropKey(at: at)
                 if at >= engine.bufferLength { caret = nil }
             }
             render(client)
@@ -783,9 +848,14 @@ final class KswimeInputController: IMKInputController {
         }
         if let at = caret {
             engine.splice(at..<at, with: chars)
+            stampKeys(at: at, count: chars.count)
             caret = at + 1
         } else {
+            // an empty buffer starts the times afresh
+            if engine.isEmpty { keyTimes = [] }
+            let had = engine.bufferLength
             engine.push(chars)
+            stampKeys(at: had, count: engine.bufferLength - had)
         }
         render(client)
         return true
@@ -862,6 +932,9 @@ final class KswimeInputController: IMKInputController {
         let selection = focusedRange ?? NSRange(location: caretOffset ?? text.length, length: 0)
         client.setMarkedText(text, selectionRange: selection, replacementRange: notFound)
 
+        // LaTeX in what is shown, as symbols: a hint under the composition
+        let symbols = Settings.shared.latexSymbols ? engine.latexUnicode(pieces.map(\.text).joined()) : nil
+        let symbolHint = symbols.map { "\($0)　⌥Return で記号として確定" }
         if escArmed {
             var rect = NSRect.zero
             client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
@@ -889,7 +962,11 @@ final class KswimeInputController: IMKInputController {
             let bunsetsuList = candidateMode && !pieces[idx].segCandidates.isEmpty
             panel.show(candidates: bunsetsuList ? pieces[idx].segCandidates : pieces[idx].candidates,
                        selected: bunsetsuList ? pieces[idx].segSelected : pieces[idx].selected, caret: rect,
-                       level: NSWindow.Level(rawValue: Int(client.windowLevel()) + 1), title: title)
+                       level: NSWindow.Level(rawValue: Int(client.windowLevel()) + 1), title: title ?? symbolHint)
+        } else if let hint = symbolHint {
+            var rect = NSRect.zero
+            client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+            panel.show(candidates: [], selected: 0, caret: rect, level: NSWindow.Level(rawValue: Int(client.windowLevel()) + 1), title: hint)
         } else {
             panel.hide()
         }
@@ -897,7 +974,9 @@ final class KswimeInputController: IMKInputController {
 
     private var notFound: NSRange { NSRange(location: NSNotFound, length: 0) }
 
-    private func commitIfNeeded() {
+    /// Commit the composition.  `asSymbols` inserts its LaTeX as Unicode
+    /// symbols; the typing log keeps the LaTeX, which is what was typed for.
+    private func commitIfNeeded(asSymbols: Bool = false) {
         // Anything that commits other than Return (a shortcut, a mode key,
         // losing the focus) gives up a registration and commits the line it
         // came from.
@@ -905,16 +984,19 @@ final class KswimeInputController: IMKInputController {
         guard !engine.isEmpty, let client = client() else { return }
         let typed = engine.buffer
         let changed = engine.userChanged
+        let gaps = keyGaps(count: engine.bufferLength)
+        keyTimes = []
         let text = engine.commit()
-        Settings.shared.appendRecord(before: lastBefore, typed: typed, committed: text, changed: changed)
+        Settings.shared.appendRecord(before: lastBefore, typed: typed, committed: text, changed: changed, gaps: gaps)
         caret = nil
         candidateMode = false
         focus = nil
         lastPieces = []
         client.setMarkedText(NSAttributedString(string: ""), selectionRange: NSRange(location: 0, length: 0), replacementRange: notFound)
-        client.insertText(text, replacementRange: notFound)
+        let inserted = asSymbols ? engine.latexUnicode(text) ?? text : text
+        client.insertText(inserted, replacementRange: notFound)
         panel.hide()
-        noteCommit(text, client)
+        noteCommit(inserted, client)
         publishLearning()
         justCommitted = true
         KswimeInputController.commitsSinceHistorySave += 1

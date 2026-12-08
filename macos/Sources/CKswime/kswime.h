@@ -36,6 +36,9 @@ void        ksw_reset_context(KswEngine *e);
 /* keystroke buffer */
 void        ksw_push(KswEngine *e, const char *utf8);
 int32_t     ksw_backspace(KswEngine *e);   /* 0 when the buffer was empty */
+/* utf8 with its LaTeX written as Unicode symbols (\alpha as α, x^2 as x²);
+ * "" when nothing in it is LaTeX.  Valid until the next call on e. */
+const char *ksw_latex_unicode(KswEngine *e, const char *utf8);
 /* 1 when the user changed what was first shown for this composition (chose a
  * candidate, forced a language, moved a boundary); call before ksw_commit */
 int32_t     ksw_user_changed(KswEngine *e);

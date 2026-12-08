@@ -96,6 +96,7 @@ pub const HELP: &str = "kswime — 半角/全角キーのいらないローマ�
   kswime judge TEXT        区切り、候補、打鍵ごとの P(英語)
   kswime stream TEXT       1打鍵ずつの推移
   kswime eval FILE.tsv     訂正打鍵数と正解率（カテゴリ<TAB>入力<TAB>期待[<TAB>前文脈]）
+  kswime rhythm LOG.tsv    打鍵の間隔で日英を見分けられるかを測る（記録の 5 列目）
   kswime replay LOG.tsv    記録の再生（前文脈<TAB>入力<TAB>確定文。続く #edit 行は確定後の打ち直し）。--online で学習しながら、--history FILE で選んだ語を覚えながら
   kswime predict-eval FILE.tsv  推測変換の採点（打鍵<TAB>狙いの語[<TAB>前文脈]）。hit@1/3/5 と MRR。既定で predict=5
   kswime weights           現在の重み一覧（名前、値、説明）
@@ -418,6 +419,9 @@ struct LogRecord<'a> {
     /// `Some(false)`: accepted as first shown, so the text may hold a mistake
     /// nobody noticed; `None` for a log written before the column existed
     chosen: Option<bool>,
+    /// milliseconds between each keystroke and the one before it (the first
+    /// is 0); empty when the line was not timed
+    gaps: Vec<u32>,
 }
 
 fn parse_log(text: &str) -> Vec<LogRecord<'_>> {
@@ -441,9 +445,128 @@ fn parse_log(text: &str) -> Vec<LogRecord<'_>> {
             Some(&"shown") => Some(false),
             _ => None,
         };
-        out.push(LogRecord { before: f[0], typed: f[1], expected: f[2].to_string(), edited: false, chosen });
+        // the fifth column: one gap per keystroke, or the line is untimed
+        let gaps: Vec<u32> = f.get(4).map(|g| g.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+        let gaps = if gaps.len() == f[1].chars().count() { gaps } else { Vec::new() };
+        out.push(LogRecord { before: f[0], typed: f[1], expected: f[2].to_string(), edited: false, chosen, gaps });
     }
     out
+}
+
+/// A gap longer than this is a pause to think, not typing rhythm.
+const RHYTHM_PAUSE_MS: u32 = 1500;
+
+/// How one stretch of letters was typed: the mean gap before a vowel that
+/// follows a consonant (inside a romaji syllable) and the mean of the other
+/// gaps (between syllables).  `None` when the stretch has not both kinds.
+fn rhythm_of(keys: &[char], gaps: &[u32]) -> Option<(f64, f64)> {
+    let vowel = |c: char| matches!(c.to_ascii_lowercase(), 'a' | 'i' | 'u' | 'e' | 'o');
+    let (mut inside, mut between): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    for i in 1..keys.len() {
+        if gaps[i] > RHYTHM_PAUSE_MS {
+            continue;
+        }
+        if vowel(keys[i]) && !vowel(keys[i - 1]) {
+            inside.push(gaps[i] as f64);
+        } else {
+            between.push(gaps[i] as f64);
+        }
+    }
+    if inside.is_empty() || between.is_empty() {
+        return None;
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    Some((mean(&inside), mean(&between)))
+}
+
+/// The chance that a value drawn from `a` is larger than one drawn from `b`
+/// (ties count half): 0.5 when the two cannot be told apart, 1.0 when every
+/// `a` is above every `b`.
+fn chance_above(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.5;
+    }
+    let mut wins = 0.0;
+    for x in a {
+        for y in b {
+            wins += if x > y { 1.0 } else if x == y { 0.5 } else { 0.0 };
+        }
+    }
+    wins / (a.len() * b.len()) as f64
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2]
+}
+
+/// Does the rhythm of typing tell romaji from English?  Romaji is typed
+/// consonant-vowel by consonant-vowel: the gap inside a syllable is short and
+/// the gap between syllables longer.  An English word has no such beat.  For
+/// every timed line the engine now gets right, each word of three letters or
+/// more gives the ratio "between / inside"; the report is how well that ratio
+/// separates the Japanese words from the English ones, and from the English
+/// words that also read as romaji (site, to), where the letters alone do not
+/// decide.
+pub fn rhythm(kb: &dyn Knowledge, o: &Opts) {
+    let path = o.positional.first().expect("log file");
+    let text = std::fs::read_to_string(path).expect("read");
+    let records = parse_log(&text);
+    let mut s = session(kb, o);
+    let (mut timed, mut used) = (0usize, 0usize);
+    let (mut ja, mut en, mut en_romaji): (Vec<f64>, Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ja_in, mut ja_btw, mut en_in, mut en_btw): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for r in records.iter().filter(|r| !r.gaps.is_empty()) {
+        timed += 1;
+        s.clear();
+        s.reset_context();
+        if !r.before.is_empty() {
+            s.set_context_from_text(r.before);
+        }
+        s.push_str(r.typed);
+        let a = s.analyze_final();
+        let pieces = s.compose_from(&a);
+        // only lines whose languages are known: the engine agrees with what
+        // was committed, or the user put the line right
+        if normalize(&s.render(&pieces)) != normalize(&r.expected) {
+            continue;
+        }
+        used += 1;
+        let keys: Vec<char> = r.typed.chars().collect();
+        for seg in a.segments.iter().filter(|x| x.lang != Lang::Neutral && x.end - x.start >= 3) {
+            let word = &keys[seg.start..seg.end];
+            if !word.iter().all(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            let Some((inside, between)) = rhythm_of(word, &r.gaps[seg.start..seg.end]) else { continue };
+            let ratio = between / inside.max(1.0);
+            if seg.lang == Lang::Ja {
+                ja.push(ratio);
+                ja_in.push(inside);
+                ja_btw.push(between);
+            } else {
+                en.push(ratio);
+                en_in.push(inside);
+                en_btw.push(between);
+                let raw: String = word.iter().map(|c| c.to_ascii_lowercase()).collect();
+                if kb.romaji().convert_all(&raw).iter().any(|k| !k.is_empty() && k.chars().all(|c| !c.is_ascii())) {
+                    en_romaji.push(ratio);
+                }
+            }
+        }
+    }
+    println!("timed lines {timed}, used {used} (the engine's output is the committed text)");
+    println!("Japanese words {}: gap inside a syllable {:.0} ms, between syllables {:.0} ms (medians of the word means)", ja.len(), median(&mut ja_in), median(&mut ja_btw));
+    println!("English words  {}: gap before a vowel after a consonant {:.0} ms, other gaps {:.0} ms", en.len(), median(&mut en_in), median(&mut en_btw));
+    println!("ratio between/inside: Japanese median {:.2}, English median {:.2}", median(&mut ja.clone()), median(&mut en.clone()));
+    println!("a Japanese word has the larger ratio than an English word with chance {:.2} (0.50 = rhythm tells nothing)", chance_above(&ja, &en));
+    println!("… than an English word that also reads as romaji ({}): {:.2}", en_romaji.len(), chance_above(&ja, &en_romaji));
+    if ja.len() < 200 || en.len() < 50 {
+        println!("too few words to conclude: wait for at least 200 Japanese and 50 English words");
+    }
 }
 
 pub fn replay(kb: &dyn Knowledge, o: &Opts) {
@@ -726,5 +849,23 @@ mod tests {
         let r = parse_log("\tisi\t石\tchosen\n\tkore\tこれ\tshown\n\tare\tあれ\n");
         assert_eq!(r.iter().map(|x| x.chosen).collect::<Vec<_>>(), vec![Some(true), Some(false), None]);
         assert_eq!(r[0].expected, "石");
+    }
+    #[test]
+    fn the_fifth_column_holds_one_gap_per_keystroke() {
+        let r = parse_log("\tisi\t石\tchosen\t0,110,190\n\tkore\tこれ\tshown\t0,100\n\tare\tあれ\tshown\t\n");
+        assert_eq!(r[0].gaps, vec![0, 110, 190]);
+        assert!(r[1].gaps.is_empty(), "gaps that do not cover the keystrokes are dropped");
+        assert!(r[2].gaps.is_empty());
+    }
+
+    #[test]
+    fn rhythm_separates_the_gap_inside_a_syllable_from_the_others() {
+        // k-a-m-i: a and i follow a consonant
+        let keys: Vec<char> = "kami".chars().collect();
+        assert_eq!(super::rhythm_of(&keys, &[0, 100, 200, 120]), Some((110.0, 200.0)));
+        // a pause is not rhythm
+        assert_eq!(super::rhythm_of(&keys, &[0, 100, 5000, 120]), None);
+        assert_eq!(super::chance_above(&[2.0, 3.0], &[1.0]), 1.0);
+        assert_eq!(super::chance_above(&[1.0], &[1.0]), 0.5);
     }
 }
