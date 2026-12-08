@@ -65,7 +65,10 @@ jobs:
 
   macos:
     name: Kswime.app (macOS, compile only)
-    runs-on: macos-14
+    # macos-14 was retired on 2026-11-02; the job was cancelled before it
+    # started.  macos-latest follows the current image (macos-26 now), so the
+    # next retirement does not stop this job.
+    runs-on: macos-latest
     needs: engine
     steps:
       - uses: actions/checkout@v4
